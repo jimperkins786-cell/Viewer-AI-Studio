@@ -1,0 +1,79 @@
+{
+  "entities": {
+    "UserSyncAnchor": {
+      "title": "UserSyncAnchor",
+      "description": "Master user profile anchor for cross-device Viewer sync ownership verification.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "displayName": { "type": "string", "description": "User display name." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrefsSync": {
+      "title": "UserPrefsSync",
+      "description": "Cross-device Viewer preferences, custom feeds, subreddit weights, read IDs, saved folders, and filters.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "weightsBySub": { "type": "object" },
+        "customFeeds": { "type": "array" },
+        "readPostIds": { "type": "array" },
+        "settings": { "type": "object" },
+        "searchHistory": { "type": "array" },
+        "savedFolders": { "type": "array" },
+        "followedUsers": { "type": "array" },
+        "mutedUsers": { "type": "array" },
+        "userTags": { "type": "object" },
+        "filterPresets": { "type": "array" },
+        "sortBySubreddit": { "type": "object" },
+        "viewedMediaUrls": { "type": "array" },
+        "savedAtByPost": { "type": "object" },
+        "workspaceFeedIds": { "type": "object" },
+        "clientUpdatedAt": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "weightsBySub",
+        "customFeeds",
+        "readPostIds",
+        "settings",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserStatsSync": {
+      "title": "UserStatsSync",
+      "description": "Cross-device Activity Stats and Wrapped ledger for the authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "version": { "type": "number" },
+        "devices": { "type": "object" },
+        "clientUpdatedAt": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "version", "devices", "clientUpdatedAt", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserSyncAnchor" },
+      "description": "Per-user ownership anchor document."
+    },
+    "/users/{userId}/sync/prefs": {
+      "schema": { "$ref": "#/entities/UserPrefsSync" },
+      "description": "Single preferences sync document owned by {userId}."
+    },
+    "/users/{userId}/sync/stats": {
+      "schema": { "$ref": "#/entities/UserStatsSync" },
+      "description": "Single activity stats sync document owned by {userId}."
+    }
+  }
+}

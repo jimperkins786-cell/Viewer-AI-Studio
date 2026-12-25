@@ -1,0 +1,56 @@
+name: Build Viewer Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'capacitor.config.json'
+      - 'package.json'
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production web bundle
+        env:
+          VITE_NATIVE_ANDROID: 'true'
+          VITE_REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID || '3cxkUpNMppgZuTedAFjOSQ' }}
+        run: npm run build
+
+      - name: Add and sync Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Build release-ready debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug
+
+      - name: Upload Viewer APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Viewer-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

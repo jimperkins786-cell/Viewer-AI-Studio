@@ -1,0 +1,38 @@
+{
+	"appId": "com.viewer.reddit",
+	"appName": "Viewer",
+	"webDir": "dist",
+	"android": {
+		"allowMixedContent": false,
+		"backgroundColor": "#000000",
+		"captureInput": true,
+		"webContentsDebuggingEnabled": false,
+		"overrideUserAgent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+	},
+	"plugins": {
+		"CapacitorHttp": {
+			"enabled": true
+		},
+		"SplashScreen": {
+			"launchAutoHide": true,
+			"backgroundColor": "#000000",
+			"androidScaleType": "CENTER_CROP"
+		},
+		"StatusBar": {
+			"overlaysWebView": false,
+			"style": "DARK",
+			"backgroundColor": "#000000"
+		}
+	},
+	"server": {
+		"androidScheme": "https",
+		"cleartext": false,
+		"allowNavigation": [
+			"*.firebaseapp.com",
+			"accounts.google.com",
+			"*.google.com",
+			"*.googleapis.com",
+			"*.gstatic.com"
+		]
+	}
+}

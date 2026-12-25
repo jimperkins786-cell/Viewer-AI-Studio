@@ -1,0 +1,23 @@
+node_modules/
+build/
+dist/
+dev-dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Local private sign-in, settings, stats, logs and signing artifacts
+.reddit-user-session.json
+.reddit-*.json
+.viewer-*
+release/
+.aistudio/
+android/local.properties
+*.keystore
+*.jks
+*.exe
+*.apk
+*.zip
+public/assets/aistudio/

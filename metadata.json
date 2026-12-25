@@ -1,0 +1,6 @@
+{
+  "name": "Viewer",
+  "description": "Media-first equalized Reddit client with full bidirectional account sync across Web, Desktop, and Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

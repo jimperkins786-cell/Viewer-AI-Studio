@@ -1,0 +1,129 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[A-Za-z0-9_-]+$');
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function hasValidAnchorFields(userId) {
+      let data = request.resource.data;
+      return data.keys().hasOnly(['ownerId', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['ownerId', 'displayName', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function hasValidPrefsFields(userId) {
+      let data = request.resource.data;
+      return data.keys().hasOnly([
+          'ownerId', 'weightsBySub', 'customFeeds', 'readPostIds', 'settings',
+          'searchHistory', 'savedFolders', 'followedUsers', 'mutedUsers',
+          'userTags', 'filterPresets', 'sortBySubreddit', 'viewedMediaUrls',
+          'savedAtByPost', 'workspaceFeedIds', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'ownerId', 'weightsBySub', 'customFeeds', 'readPostIds', 'settings',
+          'clientUpdatedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.weightsBySub is map && data.weightsBySub.size() <= 500
+        && data.customFeeds is list && data.customFeeds.size() <= 100
+        && data.readPostIds is list && data.readPostIds.size() <= 1500
+        && data.settings is map && data.settings.size() <= 120
+        && (!('searchHistory' in data) || (data.searchHistory is list && data.searchHistory.size() <= 500))
+        && (!('savedFolders' in data) || (data.savedFolders is list && data.savedFolders.size() <= 100))
+        && (!('followedUsers' in data) || (data.followedUsers is list && data.followedUsers.size() <= 500))
+        && (!('mutedUsers' in data) || (data.mutedUsers is list && data.mutedUsers.size() <= 500))
+        && (!('userTags' in data) || (data.userTags is map && data.userTags.size() <= 500))
+        && (!('filterPresets' in data) || (data.filterPresets is list && data.filterPresets.size() <= 50))
+        && (!('sortBySubreddit' in data) || (data.sortBySubreddit is map && data.sortBySubreddit.size() <= 500))
+        && (!('viewedMediaUrls' in data) || (data.viewedMediaUrls is list && data.viewedMediaUrls.size() <= 1000))
+        && (!('savedAtByPost' in data) || (data.savedAtByPost is map && data.savedAtByPost.size() <= 1000))
+        && (!('workspaceFeedIds' in data) || (data.workspaceFeedIds is map && data.workspaceFeedIds.size() <= 10))
+        && data.clientUpdatedAt is number && data.clientUpdatedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function hasValidStatsFields(userId) {
+      let data = request.resource.data;
+      return data.keys().hasOnly([
+          'ownerId', 'version', 'devices',
+          'clientUpdatedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'ownerId', 'version', 'devices',
+          'clientUpdatedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.version is number && data.version >= 1 && data.version <= 10
+        && data.devices is map && data.devices.size() <= 20
+        && data.clientUpdatedAt is number && data.clientUpdatedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && hasValidAnchorFields(userId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && hasValidAnchorFields(userId)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isOwner(userId);
+
+      match /sync/prefs {
+        allow get: if isOwner(userId) && exists(/databases/$(database)/documents/users/$(userId));
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && hasValidPrefsFields(userId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && hasValidPrefsFields(userId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if isOwner(userId);
+      }
+
+      match /sync/stats {
+        allow get: if isOwner(userId) && exists(/databases/$(database)/documents/users/$(userId));
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && hasValidStatsFields(userId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && hasValidStatsFields(userId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

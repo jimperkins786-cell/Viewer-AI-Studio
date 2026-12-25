@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en" class="dark" data-theme="amoled" data-accent="ember">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Viewer" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <title>Viewer — Equalized Reddit Reader</title>
+    <meta name="description" content="Media-first equalized Reddit client with full bidirectional account sync across Web, Desktop, and Android." />
+    <meta property="og:title" content="Viewer — Equalized Reddit Reader" />
+    <meta property="og:description" content="Media-first equalized Reddit client with full bidirectional account sync across Web, Desktop, and Android." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="preconnect" href="https://i.redd.it" crossorigin />
+    <link rel="preconnect" href="https://v.redd.it" crossorigin />
+    <link rel="preconnect" href="https://preview.redd.it" crossorigin />
+    <link rel="preconnect" href="https://i.imgur.com" crossorigin />
+    <link rel="preconnect" href="https://i.ytimg.com" crossorigin />
+    <link rel="preconnect" href="https://media.redgifs.com" crossorigin />
+    <link rel="preconnect" href="https://thumbs4.redgifs.com" crossorigin />
+    <link rel="preconnect" href="https://api.redgifs.com" crossorigin />
+    <link rel="preconnect" href="https://cdn-cf-east.streamable.com" crossorigin />
+    <link rel="preconnect" href="https://oauth.reddit.com" crossorigin />
+    <link rel="dns-prefetch" href="https://external-preview.redd.it" />
+    <link rel="dns-prefetch" href="https://api.streamable.com" />
+    <link rel="dns-prefetch" href="https://media.giphy.com" />
+    <link rel="dns-prefetch" href="https://www.reddit.com" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Public+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <script type="module" crossorigin src="/assets/index-dhdyPcO0.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-CD-ly574.css">
+  <link rel="manifest" href="/manifest.webmanifest"><script id="vite-plugin-pwa:register-sw" src="/registerSW.js"></script></head>
+  <body>
+    <div id="root"></div>
+    <script>
+      // Runs before the app itself, so a blank page can say why it is blank.
+      (function () {
+        var off = false;
+        try { off = localStorage.getItem('viewer_error_log_off') === '1'; } catch (e) {}
+        if (off) return;
+        var root = document.getElementById('root');
+        var problems = [];
+        var shown = false;
+        var started = function () { return root.childElementCount > 0; };
+        var clean = function (t) { return String(t || '').replace(/(https?:\/\/[^\s?#]+)[?#]\S*/g, '$1').slice(0, 300); };
+        function show(slow) {
+          if (started() || shown) return;
+          shown = true;
+          var box = document.createElement('div');
+          box.id = 'start-problem';
+          box.setAttribute('role', 'alert');
+          box.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#000;color:#f4f4f5;font:14px/1.5 system-ui,sans-serif';
+          var card = document.createElement('div');
+          card.style.cssText = 'max-width:440px;width:100%;border:1px solid #3f3f46;border-radius:16px;padding:22px;background:#0b0b0d';
+          var add = function (tag, text, css) {
+            var el = document.createElement(tag);
+            el.textContent = text;
+            el.style.cssText = css;
+            card.appendChild(el);
+            return el;
+          };
+          add('h1', slow ? 'Viewer is taking long to start' : 'Viewer could not start', 'font-size:18px;margin:0 0 8px');
+          add('p', navigator.onLine === false && slow
+            ? 'There is no internet connection.'
+            : slow
+              ? 'It may still open by itself. If this keeps happening, repair it: that clears old app files and keeps your settings, feeds and copies.'
+              : 'Usually an old version of the app is still stored in the browser. Repairing clears it and keeps your settings, feeds and copies.',
+            'margin:0 0 14px;color:#a1a1aa');
+          if (problems.length) add('pre', problems.join('\n'), 'white-space:pre-wrap;word-break:break-word;font-size:12px;color:#fca5a5;background:#18181b;border-radius:8px;padding:10px;margin:0 0 14px;max-height:160px;overflow:auto');
+          var btn = 'min-height:40px;padding:0 16px;border-radius:10px;font:600 13px system-ui,sans-serif;cursor:pointer;margin-right:8px;';
+          add('button', 'Repair and open', btn + 'background:#ea580c;color:#fff;border:0').onclick = function () {
+            var jobs = [];
+            try { if ('serviceWorker' in navigator) jobs.push(navigator.serviceWorker.getRegistrations().then(function (l) { return Promise.all(l.map(function (r) { return r.unregister(); })); })); } catch (e) {}
+            try { if ('caches' in window) jobs.push(caches.keys().then(function (l) { return Promise.all(l.map(function (k) { return caches.delete(k); })); })); } catch (e) {}
+            var go = function () { location.reload(); };
+            Promise.all(jobs).then(go, go);
+            setTimeout(go, 3000);
+          };
+          add('button', 'Try again', btn + 'background:transparent;color:#f4f4f5;border:1px solid #52525b').onclick = function () { location.reload(); };
+          box.appendChild(card);
+          document.body.appendChild(box);
+          try {
+            var log = JSON.parse(localStorage.getItem('viewer_error_log_v1') || '[]');
+            log.push({ at: Date.now(), from: 'start', text: (slow ? 'Slow start. ' : 'Did not start. ') + problems.join(' | ') });
+            localStorage.setItem('viewer_error_log_v1', JSON.stringify(log.slice(-100)));
+          } catch (e) {}
+          var watch = setInterval(function () { if (started()) { clearInterval(watch); box.remove(); } }, 300);
+        }
+        addEventListener('error', function (e) {
+          if (started()) return;
+          var t = e.target;
+          if (t && t !== window) {
+            // Fonts and pictures may fail; the app itself may not
+            var own = (t.tagName === 'SCRIPT' && t.src) || (t.tagName === 'LINK' && t.rel === 'stylesheet' && t.href.indexOf(location.origin) === 0 && t.href);
+            if (!own) return;
+            problems.push('Could not load ' + clean(own));
+          } else problems.push(clean(e.message));
+          setTimeout(show, 600);
+        }, true);
+        addEventListener('unhandledrejection', function (e) {
+          if (!started()) { problems.push(clean(e.reason && e.reason.message || e.reason)); setTimeout(show, 1500); }
+        });
+        setTimeout(function () { show(true); }, 12000);
+      })();
+    </script>
+  </body>
+</html>
+
