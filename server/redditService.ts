@@ -989,20 +989,22 @@ export async function fetchPostComments(
   try {
     const qs = new URLSearchParams({
       sort,
-      limit: '80',
-      depth: '5',
+      limit: '500',
+      depth: '10',
       raw_json: '1',
     });
-    const { data } = await redditFetchJson<any[]>(`${cleanPath}.json?${qs.toString()}`);
+    const normalizedPath = cleanPath.replace(/\?.*$/, '').replace(/\.json$/i, '').replace(/\/+$/, '');
+    const { data } = await fetchImpatiently<any[]>(`${normalizedPath}/.json?${qs.toString()}`, 5000);
     const rawPost = data?.[0]?.data?.children?.[0]?.data;
     const rawComments = data?.[1]?.data?.children || [];
     const post = rawPost ? normalizeRedditPost(rawPost) : undefined;
-    const parsed = parseCommentTree(rawComments, 0, 5);
+    const parsed = parseCommentTree(rawComments, 0, 10);
     const payload = { post, ...parsed };
     commentsCache.set(cacheKey, payload, 10 * 60_000);
     return { ...payload, source: 'reddit' };
-  } catch {
-    // Check seed posts fallback
+  } catch (err) {
+    // Only return seed comments when the post itself is one of the local seed posts.
+    // Returning unrelated seed comments for real Reddit posts made threads look like they only had 2 comments.
     for (const list of Object.values(SEED_POSTS_BY_SUB)) {
       const match = list.find((p) => cleanPath.includes(p.id));
       if (match) {
@@ -1015,13 +1017,7 @@ export async function fetchPostComments(
         };
       }
     }
-    const fallbackPost = SEED_POSTS_BY_SUB.architecture[0];
-    return {
-      comments: getSeedCommentsForPost(fallbackPost),
-      moreIds: [],
-      moreCount: 0,
-      source: 'seed',
-    };
+    throw err;
   }
 }
 
@@ -1031,7 +1027,7 @@ export async function fetchMoreChildren(
   sort: CommentSort,
 ): Promise<CommentNode[]> {
   if (childrenIds.length === 0) return [];
-  const batch = childrenIds.slice(0, 60);
+  const batch = childrenIds.slice(0, 100);
   const { data } = await redditFetchJson<any>('/api/morechildren', {
     method: 'POST',
     body: new URLSearchParams({
@@ -1043,7 +1039,7 @@ export async function fetchMoreChildren(
     }),
   });
   const things = data?.json?.data?.things || [];
-  return parseCommentTree(things, 0, 4).comments;
+  return parseCommentTree(things, 0, 10).comments;
 }
 
 export async function fetchSubredditAbout(sub: string): Promise<SubredditAbout> {

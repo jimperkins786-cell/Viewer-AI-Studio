@@ -303,8 +303,15 @@ app.get('/api/comments', async (req, res) => {
     ? (req.query['sort'] as CommentSort)
     : 'top';
   const refresh = req.query['refresh'] === '1';
-  const result = await fetchPostComments(permalink, sort, refresh);
-  res.json(result);
+  try {
+    const result = await fetchPostComments(permalink, sort, refresh);
+    res.json(result);
+  } catch (err) {
+    const status = (err as { status?: number }).status || 502;
+    res.status(status >= 400 && status < 600 ? status : 502).json({
+      error: err instanceof Error ? err.message : 'Failed to load comments from Reddit.',
+    });
+  }
 });
 
 app.post('/api/morechildren', requireSafeOrigin, async (req, res) => {
@@ -340,8 +347,12 @@ app.get('/api/post-by-permalink', async (req, res) => {
     res.status(400).json({ error: 'Missing permalink.' });
     return;
   }
-  const result = await fetchPostComments(permalink, 'top', false);
-  res.json({ post: result.post || null });
+  try {
+    const result = await fetchPostComments(permalink, 'top', false);
+    res.json({ post: result.post || null });
+  } catch {
+    res.json({ post: null });
+  }
 });
 
 app.get('/api/subreddit/:sub/about', async (req, res) => {

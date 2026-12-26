@@ -749,16 +749,17 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
       if (cached) return cached;
     }
     try {
-      const qs = new URLSearchParams({ sort, limit: '80', depth: '5', raw_json: '1' });
-      const { data } = await redditRequest<any[]>(`${cleanPath}.json?${qs.toString()}`);
+      const qs = new URLSearchParams({ sort, limit: '500', depth: '10', raw_json: '1' });
+      const normalizedPath = cleanPath.replace(/\?.*$/, '').replace(/\.json$/i, '').replace(/\/+$/, '');
+      const { data } = await redditRequest<any[]>(`${normalizedPath}/.json?${qs.toString()}`);
       const rawPost = data?.[0]?.data?.children?.[0]?.data;
       const rawComments = data?.[1]?.data?.children || [];
       const post = rawPost ? normalizeRedditPost(rawPost) : undefined;
-      const parsed = parseCommentTree(rawComments, 0, 5);
+      const parsed = parseCommentTree(rawComments, 0, 10);
       const res: CommentsApiResponse = { post, ...parsed, source: 'reddit' };
       commentsCache.set(cacheKey, res, 90_000);
       return res;
-    } catch {
+    } catch (err) {
       for (const list of Object.values(SEED_POSTS_BY_SUB)) {
         const match = list.find((p) => cleanPath.includes(p.id));
         if (match) {
@@ -771,12 +772,7 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
           };
         }
       }
-      return {
-        comments: getSeedCommentsForPost(SEED_POSTS_BY_SUB.architecture[0]),
-        moreIds: [],
-        moreCount: 0,
-        source: 'seed',
-      };
+      throw err;
     }
   };
 

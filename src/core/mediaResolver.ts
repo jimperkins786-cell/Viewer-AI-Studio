@@ -1032,13 +1032,13 @@ export function extractInlineCommentMedia(
 export function parseCommentTree(
   children: Array<{ kind: string; data: Record<string, any> }>,
   depth = 0,
-  maxDepth = 5,
+  maxDepth = 10,
 ): { comments: CommentNode[]; moreIds: string[]; moreCount: number } {
   const comments: CommentNode[] = [];
   let moreIds: string[] = [];
   let moreCount = 0;
 
-  for (const child of children.slice(0, 65)) {
+  for (const child of children) {
     if (child.kind === 'more') {
       const ids: string[] = Array.isArray(child.data?.children) ? child.data.children : [];
       moreIds = moreIds.concat(ids);

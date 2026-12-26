@@ -69,7 +69,10 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
   const [comments, setComments] = useState<CommentNode[]>([]);
   const [moreIds, setMoreIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingMoreReplyId, setLoadingMoreReplyId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [opOnly, setOpOnly] = useState(false);
   const [sourceOnly, setSourceOnly] = useState(false);
@@ -93,21 +96,24 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setLoadError(null);
     apiClient
-      .fetchComments(post.permalink, sort)
+      .fetchComments(post.permalink, sort, reloadNonce > 0)
       .then((res) => {
         if (!active) return;
         setComments(res.comments);
         setMoreIds(res.moreIds || []);
         setLoading(false);
       })
-      .catch(() => {
-        if (active) setLoading(false);
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Could not load comments from Reddit.');
+        setLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [post.permalink, sort]);
+  }, [post.permalink, sort, reloadNonce]);
 
   const handleVoteComment = async (node: CommentNode, dir: 1 | -1) => {
     const nextLikes: 1 | 0 | -1 = node.likes === dir ? 0 : dir;
@@ -215,14 +221,50 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
     if (moreIds.length === 0 || loadingMore) return;
     setLoadingMore(true);
     try {
-      const batch = moreIds.slice(0, 50);
+      const batch = moreIds.slice(0, 100);
       const res = await apiClient.fetchMoreComments(post.fullName, batch, sort);
       setComments((prev) => [...prev, ...res.comments]);
-      setMoreIds((prev) => prev.slice(50));
+      setMoreIds((prev) => prev.slice(100));
     } catch {
       pushToast({ message: 'Could not load additional comments.', tone: 'error' });
     } finally {
       setLoadingMore(false);
+    }
+  };
+
+  const handleLoadMoreReplies = async (node: CommentNode) => {
+    const ids = node.moreChildrenIds || [];
+    if (ids.length === 0 || loadingMoreReplyId) return;
+    setLoadingMoreReplyId(node.fullName);
+    try {
+      const batch = ids.slice(0, 100);
+      const res = await apiClient.fetchMoreComments(post.fullName, batch, sort);
+      const remaining = ids.slice(100);
+      const withDepth = (items: CommentNode[], baseDepth: number): CommentNode[] =>
+        items.map((item) => ({
+          ...item,
+          depth: baseDepth,
+          replies: withDepth(item.replies, baseDepth + 1),
+        }));
+      const fetched = withDepth(res.comments, node.depth + 1);
+      const mergeReplies = (list: CommentNode[]): CommentNode[] =>
+        list.map((c) => {
+          if (c.fullName === node.fullName) {
+            const seen = new Set(c.replies.map((r) => r.fullName));
+            return {
+              ...c,
+              replies: [...c.replies, ...fetched.filter((r) => !seen.has(r.fullName))],
+              moreChildrenIds: remaining.length > 0 ? remaining : undefined,
+              moreCount: remaining.length > 0 ? remaining.length : undefined,
+            };
+          }
+          return c.replies.length > 0 ? { ...c, replies: mergeReplies(c.replies) } : c;
+        });
+      setComments((prev) => mergeReplies(prev));
+    } catch {
+      pushToast({ message: 'Could not load more replies.', tone: 'error' });
+    } finally {
+      setLoadingMoreReplyId(null);
     }
   };
 
@@ -494,6 +536,20 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
 
             {Array.isArray(node.replies) && node.replies.length > 0 && (
               <div className="mt-1">{node.replies.map(renderComment)}</div>
+            )}
+
+            {Array.isArray(node.moreChildrenIds) && node.moreChildrenIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => handleLoadMoreReplies(node)}
+                disabled={loadingMoreReplyId === node.fullName}
+                className="mt-2 ml-3.5 text-xs font-medium hover:underline disabled:opacity-50"
+                style={{ color: 'var(--accent)' }}
+              >
+                {loadingMoreReplyId === node.fullName
+                  ? 'Loading replies...'
+                  : `Load ${node.moreCount || node.moreChildrenIds.length} more ${(node.moreCount || node.moreChildrenIds.length) === 1 ? 'reply' : 'replies'}`}
+              </button>
             )}
           </>
         )}
@@ -842,6 +898,18 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
                 style={{ backgroundColor: 'var(--bg-elevated)' }}
               />
             ))}
+          </div>
+        ) : loadError ? (
+          <div className="py-10 text-center text-sm space-y-3" style={{ color: 'var(--text-muted)' }}>
+            <p>{loadError}</p>
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="px-4 py-2 rounded-lg border text-xs font-semibold hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+            >
+              Retry loading comments
+            </button>
           </div>
         ) : comments.length === 0 ? (
           <div className="py-12 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
