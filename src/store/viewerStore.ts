@@ -1549,11 +1549,9 @@ function askOtherTabs(id: string): Promise<RedditPost> {
   });
 }
 
-/** Shows what the address of this tab asks for, and keeps the address and title of the tab right from then on. */
-async function openAppPlace(place: AppPlace): Promise<void> {
-  const { getState, setState, subscribe } = useViewerStore;
-  if (new URLSearchParams(window.location.search).get('private') === '1') setState({ incognitoMode: true });
-
+/** Keeps the address and title of the tab right from now on. */
+function followAddress(now: boolean): void {
+  const { getState, subscribe } = useViewerStore;
   const label = () => {
     const st = getState();
     const hidden = st.incognitoMode || st.panicActive || st.pinLocked;
@@ -1607,6 +1605,28 @@ async function openAppPlace(place: AppPlace): Promise<void> {
     }
   };
 
+  if (now) label();
+  subscribe((st, prev) => {
+    if (
+      st.activeCommentsPost !== prev.activeCommentsPost ||
+      st.section !== prev.section ||
+      st.activeSubreddit !== prev.activeSubreddit ||
+      st.activeUserPage !== prev.activeUserPage ||
+      st.activeFeedId !== prev.activeFeedId ||
+      st.incognitoMode !== prev.incognitoMode ||
+      st.panicActive !== prev.panicActive ||
+      st.pinLocked !== prev.pinLocked
+    ) {
+      label();
+    }
+  });
+}
+
+/** Shows what the address of this tab asks for, and keeps the address and title of the tab right from then on. */
+async function openAppPlace(place: AppPlace): Promise<void> {
+  const { getState, setState } = useViewerStore;
+  if (new URLSearchParams(window.location.search).get('private') === '1') setState({ incognitoMode: true });
+
   let opened: Promise<unknown>;
   if (place.kind === 'sub') {
     opened = getState().openSubreddit(place.sub);
@@ -1635,21 +1655,7 @@ async function openAppPlace(place: AppPlace): Promise<void> {
   }
   // Nothing was open before this in the new tab
   setState({ navStack: [] });
-  if (place.kind !== 'post') label();
-  subscribe((st, prev) => {
-    if (
-      st.activeCommentsPost !== prev.activeCommentsPost ||
-      st.section !== prev.section ||
-      st.activeSubreddit !== prev.activeSubreddit ||
-      st.activeUserPage !== prev.activeUserPage ||
-      st.activeFeedId !== prev.activeFeedId ||
-      st.incognitoMode !== prev.incognitoMode ||
-      st.panicActive !== prev.panicActive ||
-      st.pinLocked !== prev.pinLocked
-    ) {
-      label();
-    }
-  });
+  followAddress(place.kind !== 'post');
   await opened;
 }
 
@@ -3439,6 +3445,8 @@ const store = create<ViewerStoreState>((set, get) => ({
     const feedPromise = dupBoot
       ? restoreDuplicatedTab(dupBoot.sourceTabId, dupBoot.snapshot).then((ok) => {
           restoredFromDuplicate = ok;
+          // Like the tab it was copied from: one opened at the start page keeps that address
+          if (place) followAddress(true);
           installTabSnapshotLifecycle();
         })
       : (place ? openAppPlace(place) : get().loadActiveFeed(false)).finally(() => {
