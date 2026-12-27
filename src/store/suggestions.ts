@@ -2,11 +2,16 @@ import type { StoreApi } from 'zustand';
 import { apiClient, isNativeCapacitor, type SearchAsk } from '../core/apiClient';
 import type { getPostPlays } from '../core/activityStats';
 import { lookStrengths } from '../core/lookMatch';
-import { compareLooks, lookMatchingOn } from '../core/lookMatcher';
-import { knownPictureTags, pictureTaggingOn, tagPictures } from '../core/pictureTagger';
+import { ACTIVE_EMBEDDING_REVISION, compareLooks, knownPostEmbeddings, lookMatchingOn } from '../core/lookMatcher';
+import { DRAWN_ONLY_SUBREDDITS, isExtremePostAllowed } from '../core/contentSafety';
+import { personalIndex } from '../core/personalIndex';
+import { knownPictureTags, pictureTaggingOn, tagPictures, verifySourcePostsProgressively } from '../core/pictureTagger';
 import { getPostMediaFingerprint } from '../core/qolLogic';
 import { normalizeSubKey } from '../core/ranking';
 import { redgifsToPost } from '../core/redgifsPosts';
+import { rule34ToPost } from '../core/rule34Posts';
+import { isRule34Enabled, isRule34HideAiMade } from '../core/taggedSource';
+import { loadTaughtTags, scoreTaughtTag } from '../core/taughtTags';
 import {
   applyFeedbackToState,
   applyPreset,
@@ -264,7 +269,7 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
       if (!isSeedMode && (liked.has(p.fullName) || p.saved || p.likes !== 0 || st.readPostIds.has(p.id))) return false;
       if (hide && p.over18) return false;
       if (users.has((p.author || '').toLowerCase())) return false;
-      if (p.origin !== 'redgifs' && subs.has(normalizeSubKey(p.subreddit))) return false;
+      if (!p.origin && subs.has(normalizeSubKey(p.subreddit))) return false;
       const title = (p.title || '').toLowerCase();
       return !words.some((w) => title.includes(w));
     };
@@ -332,10 +337,37 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
     run.round += 1;
     const take = (posts: RedditPost[]) => {
       for (const p of posts) {
-        if (!run.pool.has(p.fullName) && !isBlockedBySafetyGuard(p)) run.pool.set(p.fullName, p);
+        if (!run.pool.has(p.fullName) && !isBlockedBySafetyGuard(p)) {
+          run.pool.set(p.fullName, p);
+          personalIndex.record(p);
+        }
       }
       onNews();
     };
+
+    const likesDrawnOr3D =
+      likedKeys(taste.subs, 25).some((s) => DRAWN_ONLY_SUBREDDITS.has(s.toLowerCase())) ||
+      likedKeys(taste.words, 25).some((w) => /^(?:hentai|anime|3d|sfm|blender|rule34|comic|comics|doujinshi|paizuri|futanari|yuri)$/i.test(w));
+
+    const r34Task =
+      !hide && isRule34Enabled() && pictureTaggingOn() && likesDrawnOr3D
+        ? (async () => {
+            const seedWords = likedKeys(taste.words, 8).filter((w) => w.length >= 3).slice(0, 2);
+            const r34Query = seedWords.length > 0 ? seedWords : ['anime'];
+            const res = await apiClient
+              .searchRule34({ tags: r34Query, pid: run.round - 1, limit: 24, hideAiMade: isRule34HideAiMade() })
+              .catch(() => ({ items: [], pid: 0, filteredCount: 0 }));
+            if (res.items.length > 0) {
+              const posts = res.items.map(rule34ToPost);
+              void verifySourcePostsProgressively(
+                posts,
+                (safePost) => take([safePost]),
+                () => isOnScreen(run) && runs.get(run.key) === run,
+              );
+            }
+          })()
+        : undefined;
+
     await Promise.all([
       asks.length > 0 ? apiClient.searchMany(asks, (_i, res) => res && take(res.posts)) : undefined,
       targetSubs.length > 0
@@ -346,6 +378,7 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
             })
             .catch(() => {})
         : undefined,
+      r34Task,
     ]);
     run.emptyRounds = run.pool.size > before ? 0 : run.emptyRounds + 1;
   };
@@ -371,6 +404,7 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
         const existing = run.pool.get(p.fullName);
         if (!existing) {
           run.pool.set(p.fullName, p);
+          personalIndex.record(p);
           added += 1;
         } else if (p.redgifsTags?.length && !existing.redgifsTags?.length) {
           run.pool.set(p.fullName, {
@@ -383,7 +417,7 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
       }
       // Learn related subreddits from Reddit matches
       for (const p of posts) {
-        if (p.origin === 'redgifs') continue;
+        if (p.origin) continue;
         const s = normalizeSubKey(p.subreddit);
         if (s && !profile.subreddits.includes(s) && !s.startsWith('u_') && run.relatedSubs.size < 12) {
           run.relatedSubs.add(s);
@@ -392,15 +426,49 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
       if (added > 0) onNews();
     };
 
+    // 0. Instant local recall from the personal index (re-checked by safety guard)
+    if (run.round === 1) {
+      const seedEmb = run.seeds.length > 0 ? personalIndex.getEmbedding(run.seeds[0].fullName, ACTIVE_EMBEDDING_REVISION) : null;
+      const localHits = personalIndex.query({
+        tags: profile.tags,
+        embedding: seedEmb || undefined,
+        modelRevision: ACTIVE_EMBEDDING_REVISION,
+        excludeIds: excludeSet,
+        hideNsfw: hide,
+        limit: 40,
+      });
+      if (localHits.length > 0) take(localHits.map((h) => h.post));
+    }
+
     const tasks: Array<Promise<unknown>> = [];
 
-    // 1. RedGIFs parallel tag & niche searches (when NSFW isn't hidden & seed is adult or RedGIFs)
+    // 1. RedGIFs parallel tag & niche searches with fallback when strict pair returns nothing
     if (!hide && (profile.over18 || run.seeds.some((s) => s.origin === 'redgifs' || s.video?.redgifsId))) {
       const rgType = run.options.format === 'image' ? 'i' : run.options.format === 'video' ? 'g' : undefined;
-      for (const tagPair of plan.redgifsTags.slice(0, 2)) {
+      const primaryRg = plan.redgifsTags[0];
+      const fallbackRg = plan.redgifsTags[1];
+      if (primaryRg) {
         tasks.push(
           apiClient
-            .searchRedgifs({ tags: tagPair, order: plan.redgifsOrder, count: 40, page: pageNum, type: rgType })
+            .searchRedgifs({ tags: primaryRg, order: plan.redgifsOrder, count: 40, page: pageNum, type: rgType })
+            .then(async (res) => {
+              const posts = res.items.map((item) => redgifsToPost(item, item.userName, native));
+              if (posts.length > 0) {
+                take(posts);
+              } else if (fallbackRg) {
+                const fb = await apiClient
+                  .searchRedgifs({ tags: fallbackRg, order: plan.redgifsOrder, count: 40, page: pageNum, type: rgType })
+                  .catch(() => ({ items: [] }));
+                take(fb.items.map((item) => redgifsToPost(item, item.userName, native)));
+              }
+            })
+            .catch(() => {}),
+        );
+      }
+      if (plan.redgifsTags[1] && primaryRg) {
+        tasks.push(
+          apiClient
+            .searchRedgifs({ tags: plan.redgifsTags[1], order: plan.redgifsOrder, count: 40, page: pageNum, type: rgType })
             .then((res) => take(res.items.map((item) => redgifsToPost(item, item.userName, native))))
             .catch(() => {}),
         );
@@ -421,6 +489,46 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
             .catch(() => {}),
         );
       }
+    }
+
+    // 1b. Rule34.xxx distinctive-first search with looser fallback + progressive visual safety check
+    if (
+      !hide &&
+      isRule34Enabled() &&
+      pictureTaggingOn() &&
+      (profile.confirmedDrawnOr3D || run.seeds.some((s) => s.origin === 'rule34')) &&
+      plan.rule34Queries.length > 0
+    ) {
+      const hideAi = isRule34HideAiMade();
+      const pid = Math.max(0, run.round - 1);
+      tasks.push(
+        (async () => {
+          let foundItems = [] as Awaited<ReturnType<typeof apiClient.searchRule34>>['items'];
+          for (const qTags of plan.rule34Queries.slice(0, 3)) {
+            const res = await apiClient
+              .searchRule34({ tags: qTags, pid, limit: 30, hideAiMade: hideAi })
+              .catch(() => ({ items: [], pid, filteredCount: 0 }));
+            if (res.items.length > 0) {
+              foundItems = res.items;
+              break;
+            }
+          }
+          if (foundItems.length > 0) {
+            const r34Posts = foundItems.map(rule34ToPost);
+            // Progressive visual underage check: show each post only after it passes!
+            void verifySourcePostsProgressively(
+              r34Posts,
+              (safePost) => {
+                take([safePost]);
+                if (isOnScreen(run) && runs.get(run.key) === run) {
+                  renderSimilarPool(run, run.taste || tasteNow(), Math.max(PAGE, get().suggest.posts.length), {}, !atTop());
+                }
+              },
+              () => isOnScreen(run) && runs.get(run.key) === run,
+            );
+          }
+        })(),
+      );
     }
 
     // 2. Reddit searches using content tags (NOT clickbait title words) + creator listings
@@ -488,7 +596,8 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
       const post = st.entities[raw.fullName] ? { ...raw, ...st.entities[raw.fullName], redgifsTags: raw.redgifsTags || st.entities[raw.fullName].redgifsTags, redgifsNiches: raw.redgifsNiches || st.entities[raw.fullName].redgifsNiches } : raw;
       if (ok(post)) eligible.push(post);
     }
-    return rankCandidates(
+    const embeddings = knownPostEmbeddings(eligible);
+    const ranked = rankCandidates(
       eligible,
       run.profile || buildMultiSeedProfile(run.seeds),
       run.options,
@@ -497,7 +606,26 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
       tasteToTieBreaker(taste),
       excludeIds,
       strengthsOf(run.looks),
+      embeddings,
     );
+
+    // Optional local taught-tag boost (sorts results already found on this device)
+    if (run.options.taughtTagId) {
+      const taught = loadTaughtTags().find((m) => m.id === run.options.taughtTagId);
+      if (taught) {
+        for (const item of ranked) {
+          const vec = embeddings.get(item.post.fullName);
+          if (!vec) continue;
+          const prob = scoreTaughtTag(taught, vec, ACTIVE_EMBEDDING_REVISION);
+          if (prob !== null) {
+            item.score += (prob - 0.5) * 10;
+            if (prob >= 0.65) item.reason = `★ ${taught.name} · ${item.reason.split(' · ')[0]}`;
+          }
+        }
+        ranked.sort((a, b) => b.score - a.score);
+      }
+    }
+    return ranked;
   };
 
   /**
@@ -606,10 +734,12 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
     const ok = mayShow(false);
     const seen = new Set(st.suggest.posts.map((p) => getPostMediaFingerprint(p)).filter(Boolean));
     const candidates: Suggestion[] = [];
+    const likedTasteWords = [...likedKeys(taste.words, 40), ...likedKeys(taste.subs, 40)];
     for (const raw of run.pool.values()) {
       if (run.shown.has(raw.fullName)) continue;
       const post = st.entities[raw.fullName] || raw;
       if (!ok(post)) continue;
+      if (!isExtremePostAllowed(post, { likedTags: likedTasteWords })) continue;
       const fp = getPostMediaFingerprint(post);
       if (fp && seen.has(fp)) continue;
       if (fp) seen.add(fp);
@@ -1010,6 +1140,37 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
     const collected: RedditPost[] = [];
 
     const tasks: Array<Promise<unknown>> = [];
+    if (
+      !hide &&
+      isRule34Enabled() &&
+      pictureTaggingOn() &&
+      (profile.confirmedDrawnOr3D || enriched.origin === 'rule34') &&
+      plan.rule34Queries.length > 0
+    ) {
+      const hideAi = isRule34HideAiMade();
+      tasks.push(
+        (async () => {
+          for (const qTags of plan.rule34Queries.slice(0, 2)) {
+            const res = await apiClient
+              .searchRule34({ tags: qTags, pid: 0, limit: 16, hideAiMade: hideAi })
+              .catch(() => ({ items: [], pid: 0, filteredCount: 0 }));
+            if (res.items.length > 0) {
+              const verified: RedditPost[] = [];
+              await Promise.race([
+                verifySourcePostsProgressively(
+                  res.items.map(rule34ToPost),
+                  (safePost) => verified.push(safePost),
+                  () => true,
+                ),
+                new Promise<void>((r) => setTimeout(r, REEL_TAGS_MS)),
+              ]);
+              collected.push(...verified);
+              break;
+            }
+          }
+        })(),
+      );
+    }
     if (!hide && (profile.over18 || enriched.origin === 'redgifs' || enriched.video?.redgifsId)) {
       for (const tags of plan.redgifsTags.slice(0, 2)) {
         tasks.push(
@@ -1058,8 +1219,9 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
     const ok = mayShow(true);
     const deduped = dedupeCrossPlatform(collected, new Set([enriched.fullName])).filter(ok);
     const taste = tasteToTieBreaker(tasteNow());
+    const embeddings = knownPostEmbeddings(deduped);
     const rank = (looks?: Map<string, number>) =>
-      rankCandidates(deduped, profile, options, emptyFeedback(), new Set(), taste, new Set([enriched.fullName]), looks);
+      rankCandidates(deduped, profile, options, emptyFeedback(), new Set(), taste, new Set([enriched.fullName]), looks, embeddings);
     let ranked = rank();
     if (lookMatchingOn()) {
       const looks = await Promise.race([

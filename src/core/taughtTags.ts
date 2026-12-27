@@ -111,9 +111,9 @@ export function trainTaughtTagClassifier(
   for (let i = 0; i < dim; i += 1) w[i] = (posMean[i] - negMean[i]) * 2.0;
   let b = 0;
 
-  const steps = opts?.steps ?? 80;
-  const lr = opts?.lr ?? 0.65;
-  const l2 = opts?.l2 ?? 0.015;
+  const steps = opts?.steps ?? 250;
+  const lr = opts?.lr ?? 3.5;
+  const l2 = opts?.l2 ?? 0.005;
 
   // Class-balanced sample weights so 15 positives vs 200 negatives stay balanced
   const wPos = 0.5 / posNorm.length;

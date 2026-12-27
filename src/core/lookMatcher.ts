@@ -1,7 +1,12 @@
 import { closestLooks, lookPictureUrl } from './lookMatch';
+import { personalIndex } from './personalIndex';
+import { registerModelSlot, releaseOtherBigModels } from './pictureCoordinator';
 import { canUseGraphicsChip, deleteUnusedModels, modelIsOn, pictureModelsSupported, setModelOn, startModel } from './pictureHelpers';
+import { MODELS } from './pictureModels';
 import type { PictureReply, PictureRequest } from './pictureWorker';
 import type { RedditPost } from './types';
+
+export const ACTIVE_EMBEDDING_REVISION = `${MODELS.looks.id}@${MODELS.looks.revision}`;
 
 const IDLE_MS = 3 * 60_000;
 const KEEP_VECTORS = 3000;
@@ -60,7 +65,10 @@ function stop(): void {
   for (const job of [...queue, ...open.values()]) job.done(null);
   queue = [];
   open.clear();
+  if (status === 'ready') setStatus('idle');
 }
+
+registerModelSlot('looks', stop);
 
 /** The model holds a good deal of memory, so it goes when nobody has needed it for a while. */
 function restIdleTimer(): void {
@@ -68,14 +76,15 @@ function restIdleTimer(): void {
   idleTimer = setTimeout(() => {
     if (helpers.some((h) => h.busy > 0) || queue.length > 0) return restIdleTimer();
     stop();
-    if (status === 'ready') setStatus('idle');
   }, IDLE_MS);
 }
 
-const startWorker = (device: 'webgpu' | 'wasm'): Promise<Helper> => startModel('looks', device).then((worker) => ({ worker, busy: 0 }));
+const startWorker = (device: 'webgpu' | 'wasm'): Promise<Helper> =>
+  startModel('looks', device).then((worker) => ({ worker, busy: 0 }));
 
 function load(): Promise<boolean> {
   if (engine) return engine;
+  releaseOtherBigModels('looks');
   const mine = round;
   setStatus('loading');
   engine = (async () => {
@@ -87,7 +96,6 @@ function load(): Promise<boolean> {
         chip = started.length > 0;
       }
       if (!chip) {
-        // Two side by side are nearly twice as fast. The second one finds the files already there
         started = [await startWorker('wasm')];
         await startWorker('wasm').then((h) => started.push(h), () => {});
       }
@@ -143,7 +151,6 @@ function vectorOf(url: string): Promise<Float32Array | null> {
   if (asked) return asked;
   const answer = new Promise<Float32Array | null>((done) => queue.push({ url, done })).then((vector) => {
     waiting.delete(url);
-    // One that could not be read may only have been slow, so it can be asked for again
     if (vector) {
       vectors.set(url, vector);
       if (vectors.size > KEEP_VECTORS) vectors.delete(vectors.keys().next().value as string);
@@ -154,9 +161,49 @@ function vectorOf(url: string): Promise<Float32Array | null> {
   return answer;
 }
 
+/** Returns already-cached embeddings for `posts` (from memory or personal index), with zero inference. */
+export function knownPostEmbeddings(posts: readonly RedditPost[]): Map<string, Float32Array> {
+  const out = new Map<string, Float32Array>();
+  for (const post of posts) {
+    const url = lookPictureUrl(post);
+    const inMem = url ? vectors.get(url) : undefined;
+    if (inMem) {
+      out.set(post.fullName, inMem);
+      continue;
+    }
+    const indexed = personalIndex.getEmbedding(post.fullName, ACTIVE_EMBEDDING_REVISION);
+    if (indexed) {
+      out.set(post.fullName, indexed);
+      if (url) vectors.set(url, indexed);
+    }
+  }
+  return out;
+}
+
+/** Computes MobileCLIP S2 embeddings for a set of posts (used by Teach a tag and near-duplicate checks). */
+export async function computePostEmbeddings(posts: readonly RedditPost[]): Promise<Map<string, Float32Array>> {
+  const out = knownPostEmbeddings(posts);
+  const missing = posts.filter((p) => !out.has(p.fullName) && Boolean(lookPictureUrl(p)));
+  if (missing.length === 0 || !pictureModelsSupported()) return out;
+  if (!(await load())) return out;
+  restIdleTimer();
+  const jobs = missing.map((p) => {
+    const url = lookPictureUrl(p)!;
+    return vectorOf(url).then((vec) => {
+      if (vec) {
+        out.set(p.fullName, vec);
+        personalIndex.record(p, { embedding: vec, modelRevision: ACTIVE_EMBEDDING_REVISION });
+      }
+    });
+  });
+  feed();
+  await Promise.all(jobs);
+  return out;
+}
+
 /**
  * How close the pictures of these posts are to the starting posts, or null where a picture cannot be read.
- * Of a long list it takes the ones it knows and the first new ones.
+ * Also stores computed embeddings in the personal index for instant local recall & near-duplicate removal.
  */
 export async function compareLooks(seeds: RedditPost[], posts: RedditPost[]): Promise<Map<string, number | null>> {
   const out = new Map<string, number | null>();
@@ -169,6 +216,8 @@ export async function compareLooks(seeds: RedditPost[], posts: RedditPost[]): Pr
   const jobs: Array<Promise<Float32Array | null>> = [];
   for (const post of posts) {
     const url = lookPictureUrl(post);
+    const indexed = !vectors.has(url || '') ? personalIndex.getEmbedding(post.fullName, ACTIVE_EMBEDDING_REVISION) : null;
+    if (indexed && url) vectors.set(url, indexed);
     if (url && !vectors.has(url) && room-- <= 0) continue;
     batch.push(post);
     jobs.push(url ? vectorOf(url) : Promise.resolve(null));
@@ -177,11 +226,19 @@ export async function compareLooks(seeds: RedditPost[], posts: RedditPost[]): Pr
   const seedVectors = (await Promise.all(seedJobs)).filter((v): v is Float32Array => Boolean(v));
   const found = await Promise.all(jobs);
   if (helpers.length > 0 && seedVectors.length === 0 && !found.some(Boolean)) {
-    // Not one picture worked, as when the graphics chip was reset. The next time starts afresh
     stop();
-    setStatus('idle');
   }
   if (seedVectors.length === 0) return out;
+
+  // Record vectors into personal index for fast future recall & near-duplicate detection
+  seeds.forEach((s, i) => {
+    const sv = seedVectors[i];
+    if (sv) personalIndex.record(s, { embedding: sv, modelRevision: ACTIVE_EMBEDDING_REVISION });
+  });
+  found.forEach((vec, i) => {
+    if (vec) personalIndex.record(batch[i], { embedding: vec, modelRevision: ACTIVE_EMBEDDING_REVISION });
+  });
+
   closestLooks(seedVectors, found).forEach((closeness, i) => out.set(batch[i].fullName, closeness));
   return out;
 }

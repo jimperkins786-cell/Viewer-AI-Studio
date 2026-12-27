@@ -12,6 +12,8 @@ import {
 import { pictureModelsSupported } from '../core/pictureHelpers';
 import { onTagStatus, setPictureTagging, tagStatus } from '../core/pictureTagger';
 import { describePictureTagIndicator } from '../core/pictureTaggingUi';
+import { loadTaughtTags, onTaughtTagsChange } from '../core/taughtTags';
+import { TeachTagModal } from './TeachTagModal';
 import {
   DEFAULT_SUGGEST_OPTIONS,
   isTagFuzzy,
@@ -246,10 +248,17 @@ export function SuggestControls() {
   const [addingTag, setAddingTag] = useState(false);
   const [newTagText, setNewTagText] = useState('');
   const [confirmTagAction, setConfirmTagAction] = useState<'enable' | 'disable' | null>(null);
+  const [teachOpen, setTeachOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 768 : false));
 
   const modelsSupported = pictureModelsSupported();
   const pictureStatus = useSyncExternalStore(onTagStatus, tagStatus);
+  const taughtKey = useSyncExternalStore(onTaughtTagsChange, () =>
+    loadTaughtTags()
+      .map((t) => `${t.id}:${t.name}:${t.updatedAt}`)
+      .join('|'),
+  );
+  const taughtTags = React.useMemo(() => (taughtKey ? loadTaughtTags() : []), [taughtKey]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -520,6 +529,42 @@ export function SuggestControls() {
           <span className="text-[13px] leading-none">≈</span>
           <span>Fuzzy tags</span>
         </button>
+        {modelsSupported &&
+          taughtTags.map((tt) => {
+            const active = options.taughtTagId === tt.id;
+            return (
+              <button
+                key={tt.id}
+                type="button"
+                aria-pressed={active}
+                data-testid={`suggest-taught-${tt.id}`}
+                onClick={() => updateSuggestOptions({ taughtTagId: active ? null : tt.id })}
+                title="Taught tag — sorts results already found on this device (cannot search a site for this tag)."
+                className="min-h-[28px] px-2.5 rounded-full border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors"
+                style={{
+                  borderColor: active ? 'var(--accent)' : 'var(--border-strong)',
+                  backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
+                  color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                }}
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>{tt.name}</span>
+              </button>
+            );
+          })}
+        {modelsSupported && (
+          <button
+            type="button"
+            onClick={() => setTeachOpen(true)}
+            data-testid="suggest-teach-tag-btn"
+            title="Teach a tag from 10–20 example posts to sort results on this device"
+            className="min-h-[28px] px-2.5 rounded-md border border-dashed text-[11.5px] font-medium inline-flex items-center gap-1 hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>Teach a tag…</span>
+          </button>
+        )}
       </div>
       {Object.keys(options.tagRules).length > 0 && (
         <p className="text-[11px]" style={{ color: 'var(--text-muted)' }} data-testid="suggest-tag-legend">
@@ -676,8 +721,8 @@ export function SuggestControls() {
             >
               <p className="leading-snug flex-1 min-w-[200px]">
                 {confirmTagAction === 'enable'
-                  ? 'Turn on picture tagging? Downloads about 370 MB the first time to read untagged adult posts on this device.'
-                  : 'Turn off picture tagging? This deletes the ~370 MB downloaded model from this device.'}
+                  ? 'Turn on picture tagging? Downloads about 403 MB once (WD ViT v3 + 24 MB gore check) to tag untagged adult posts and run visual safety checks on this device.'
+                  : 'Turn off picture tagging? This deletes the ~403 MB downloaded models from this device.'}
               </p>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
@@ -691,7 +736,7 @@ export function SuggestControls() {
                       : { backgroundColor: '#DC2626', color: '#FFFFFF' }
                   }
                 >
-                  {confirmTagAction === 'enable' ? 'Download (~370 MB)' : 'Turn off & delete'}
+                  {confirmTagAction === 'enable' ? 'Download (~403 MB)' : 'Turn off & delete'}
                 </button>
                 <button
                   type="button"
@@ -765,6 +810,13 @@ export function SuggestControls() {
             <MoreOptionsGrid options={options} onChange={updateSuggestOptions} />
           </div>
         </div>
+      )}
+      {teachOpen && (
+        <TeachTagModal
+          open={teachOpen}
+          onClose={() => setTeachOpen(false)}
+          candidatePosts={[...suggest.seeds, ...suggest.posts]}
+        />
       )}
     </section>
   );

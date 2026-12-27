@@ -43,6 +43,8 @@ export interface SuggestOptions {
   popularity: PopularityOption;
   /** 0 = very close match, 1 = adventurous. */
   explore: number;
+  /** Optional local taught tag ID used to sort/boost results already found. */
+  taughtTagId?: string | null;
 }
 
 export interface SuggestFeedback {

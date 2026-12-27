@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readTags } from './pictureTags';
+import { readTags, readWdTags, WD_TAG_COUNT } from './pictureTags';
+import { WD_EXTREME_INDICES, WD_TEXT_COMIC_INDICES, WD_UNDERAGE_INDICES } from './wdTagCatalog';
 import { buildMultiSeedProfile, buildSearchPlan, DEFAULT_SUGGEST_OPTIONS, extractContentProfile, isUnsafeText } from './similarityEngine';
 import type { RedditPost } from './types';
 
@@ -67,5 +68,65 @@ describe('tags read from the picture', () => {
   it('never outweigh those of the uploader', () => {
     const profile = extractContentProfile(post({ redgifsTags: ['Cowgirl'], pictureTags: ['blowjob'] }));
     assert.ok(profile.tagWeights.cowgirl > (profile.tagWeights.blowjob || 0));
+  });
+});
+
+describe('readWdTags (WD ViT v3 raw probabilities + safety + extreme + text/comic)', () => {
+  const wdProbs = (entries: Record<number, number>) => {
+    const arr = new Float32Array(WD_TAG_COUNT).fill(0.001);
+    for (const [k, v] of Object.entries(entries)) arr[Number(k)] = v;
+    return arr;
+  };
+
+  it('blocks ANY underage signal on raw scores BEFORE cleanup, even on confirmed drawn/3D posts', () => {
+    for (const idx of WD_UNDERAGE_INDICES) {
+      const res = readWdTags(wdProbs({ [idx]: 0.2, 808: 0.92 }), { confirmedDrawnOr3D: true, requireVerified: true });
+      assert.equal(res.verdict.allowed, false, `WD underage index ${idx} must block`);
+      assert.deepEqual(res.tags, []);
+    }
+  });
+
+  it('keeps extreme tags on confirmed drawn/3D posts, blocks them on real posts, and blocks when paired with underage', () => {
+    const guroIdx = WD_EXTREME_INDICES.guro;
+    const bloodIdx = WD_EXTREME_INDICES.blood;
+    const loliIdx = WD_UNDERAGE_INDICES[0];
+
+    // Confirmed drawn/3D -> tagged, not blocked
+    const drawn = readWdTags(wdProbs({ [guroIdx]: 0.72, [bloodIdx]: 0.85, 808: 0.7 }), {
+      confirmedDrawnOr3D: true,
+      nsflScore: 0.6,
+    });
+    assert.equal(drawn.verdict.allowed, true);
+    assert.ok(drawn.extremeTags.includes('guro'));
+    assert.ok(drawn.extremeTags.includes('blood'));
+
+    // Real/unconfirmed -> NSFL blocks & real-only extreme tags excluded
+    const realNsfl = readWdTags(wdProbs({ [guroIdx]: 0.72 }), {
+      confirmedDrawnOr3D: false,
+      nsflScore: 0.55,
+    });
+    assert.equal(realNsfl.verdict.allowed, false);
+    assert.equal(realNsfl.verdict.reason, 'real-gore-signal');
+
+    // Extreme + underage signal -> ALWAYS blocked even on confirmed drawn!
+    const both = readWdTags(wdProbs({ [guroIdx]: 0.85, [loliIdx]: 0.22 }), { confirmedDrawnOr3D: true });
+    assert.equal(both.verdict.allowed, false);
+    assert.equal(both.verdict.reason, 'underage-signal');
+  });
+
+  it('detects comic and text tags and uses stricter thresholds on real images than drawn art', () => {
+    const comicProbs = wdProbs({
+      [WD_TEXT_COMIC_INDICES.comic]: 0.82,
+      [WD_TEXT_COMIC_INDICES['speech bubble']]: 0.74,
+      [WD_TEXT_COMIC_INDICES['english text']]: 0.65,
+      808: 0.50, // paizuri at 0.50 -> accepted on drawn (>=0.42), rejected on real (<0.62)
+    });
+    const drawn = readWdTags(comicProbs, { confirmedDrawnOr3D: true });
+    assert.ok(drawn.textComicTags.includes('comic'));
+    assert.ok(drawn.textComicTags.includes('speech bubble'));
+    assert.ok(drawn.tags.includes('paizuri'));
+
+    const real = readWdTags(comicProbs, { confirmedDrawnOr3D: false });
+    assert.equal(real.tags.includes('paizuri'), false);
   });
 });

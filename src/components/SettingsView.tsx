@@ -54,6 +54,9 @@ import {
   taggedSourcesSupported,
   type TaggedSourceStatus,
 } from '../core/taggedSource';
+import { personalIndex } from '../core/personalIndex';
+import { deleteTaughtTag, loadTaughtTags, onTaughtTagsChange } from '../core/taughtTags';
+import { TeachTagModal } from './TeachTagModal';
 import {
   DEFAULT_UI_SCALE,
   MAX_UI_SCALE,
@@ -80,10 +83,10 @@ const LOOK_STATUS_TEXT: Record<LookStatus, string> = {
 };
 
 function tagStatusText(status: TagStatus): string {
-  if (status.state === 'loading') return `Getting ready, ${status.percent}%. The first time downloads about 370 MB.`;
-  if (status.state === 'on') return 'On for this computer. Loads for a moment when you open More like this on a post without tags.';
+  if (status.state === 'loading') return `Getting ready, ${status.percent}%. The first time downloads about 403 MB.`;
+  if (status.state === 'on') return 'On for this computer. Loads for a moment when you open More like this on a post without tags or check new-source posts.';
   if (status.state === 'failed') return 'Could not start. Check your connection. It tries again when you open More like this.';
-  return 'For adult posts that nobody tagged. Finds the act in the picture on this computer, then searches Reddit and RedGIFs for it. Downloads about 370 MB once. Turning it off deletes it.';
+  return 'Reads untagged adult posts (including drawn, 3D, comics, and video frames) on this computer and runs the visual safety check. Downloads about 403 MB once (WD ViT v3 + gore check). Turning it off deletes them.';
 }
 
 /** Kept on this computer only, so these are not among the synced settings. */
@@ -92,7 +95,22 @@ function PictureModelSettings({ disabled }: { disabled: boolean }) {
   const tags = useSyncExternalStore(onTagStatus, tagStatus);
   const r34On = useSyncExternalStore(onTaggedSourceChange, isRule34Enabled);
   const r34HideAi = useSyncExternalStore(onTaggedSourceChange, isRule34HideAiMade);
+  const indexStats = useSyncExternalStore(
+    personalIndex.subscribe,
+    () => {
+      const s = personalIndex.stats();
+      return `${s.count}|${s.withEmbeddings}|${s.maxEntries}`;
+    },
+  );
+  const taughtCount = useSyncExternalStore(onTaughtTagsChange, () => loadTaughtTags().length);
   const [r34Status, setR34Status] = useState<TaggedSourceStatus | null>(null);
+  const [teachOpen, setTeachOpen] = useState(false);
+
+  const [idxCount, idxWithEmb, idxMax] = indexStats.split('|').map(Number);
+
+  useEffect(() => {
+    void personalIndex.hydrate();
+  }, []);
 
   useEffect(() => {
     if (!taggedSourcesSupported()) return;
@@ -181,6 +199,57 @@ function PictureModelSettings({ disabled }: { disabled: boolean }) {
           </label>
         </div>
       )}
+      <div className="flex flex-wrap items-center justify-between gap-3 p-2.5 rounded-lg border" style={{ borderColor: 'var(--border-subtle)' }}>
+        <span style={{ color: 'var(--text-primary)' }}>
+          Personal discovery index (this device only)
+          <span className="block text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }} data-testid="personal-index-stats">
+            {idxCount} saved posts ({idxWithEmb} with picture numbers), limit {idxMax.toLocaleString()}. Instant local matches; never synced.
+          </span>
+        </span>
+        <button
+          type="button"
+          data-testid="clear-personal-index-btn"
+          disabled={idxCount === 0}
+          onClick={() => void personalIndex.clear()}
+          className="px-2.5 py-1.5 rounded-lg border text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 shrink-0"
+          style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+        >
+          Clear index
+        </button>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 p-2.5 rounded-lg border" style={{ borderColor: 'var(--border-subtle)' }}>
+        <span style={{ color: 'var(--text-primary)' }}>
+          Taught tags ({taughtCount})
+          <span className="block text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+            Teach your own tags from 10–20 example posts. Sorts results already found; cannot search a site for the new tag.
+          </span>
+        </span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            data-testid="open-teach-tag-settings-btn"
+            disabled={disabled}
+            onClick={() => setTeachOpen(true)}
+            className="px-2.5 py-1.5 rounded-lg border text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+          >
+            Manage / Teach…
+          </button>
+          {taughtCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                for (const m of loadTaughtTags()) deleteTaughtTag(m.id);
+              }}
+              className="px-2 py-1.5 rounded-lg border text-xs hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}
+            >
+              Clear all
+            </button>
+          )}
+        </div>
+      </div>
+      {teachOpen && <TeachTagModal open={teachOpen} onClose={() => setTeachOpen(false)} />}
     </>
   );
 }

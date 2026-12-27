@@ -3,9 +3,13 @@ import { MODELS, type ModelKind } from './pictureModels';
 import type { PictureReply, PictureRequest } from './pictureWorker';
 
 /** Only for this computer: a phone that syncs with it must not start downloading a model. */
-const ON_KEYS: Record<ModelKind, string> = { looks: 'viewer_match_by_looks', tags: 'viewer_tag_by_picture' };
+const ON_KEYS: Record<ModelKind, string> = {
+  looks: 'viewer_match_by_looks',
+  tags: 'viewer_tag_by_picture',
+  gore: 'viewer_gore_safety_check',
+};
 /** Where Transformers.js keeps the models and its engine. */
-const MODEL_CACHE = 'transformers-cache';
+export const MODEL_CACHE = 'transformers-cache';
 
 export function pictureModelsSupported(): boolean {
   if (typeof window === 'undefined' || !window.isSecureContext || isNativeCapacitor()) return false;
@@ -15,7 +19,12 @@ export function pictureModelsSupported(): boolean {
 
 export function modelIsOn(kind: ModelKind): boolean {
   try {
-    return pictureModelsSupported() && localStorage.getItem(ON_KEYS[kind]) === '1';
+    if (!pictureModelsSupported()) return false;
+    // The tiny 24 MB gore safety classifier stays paired with picture tagging unless explicitly disabled
+    if (kind === 'gore') {
+      return localStorage.getItem(ON_KEYS.tags) === '1' || localStorage.getItem(ON_KEYS.gore) === '1';
+    }
+    return localStorage.getItem(ON_KEYS[kind]) === '1';
   } catch {
     return false;
   }
@@ -30,7 +39,7 @@ export function setModelOn(kind: ModelKind, on: boolean): void {
   }
 }
 
-/** Deletes the files of models that are off or no longer used. The engine stays while one of them is on. */
+/** Deletes the files of models that are off or no longer used. The engine stays while any model is on. */
 export async function deleteUnusedModels(): Promise<void> {
   const on = (Object.keys(MODELS) as ModelKind[]).filter(modelIsOn);
   try {
@@ -40,7 +49,9 @@ export async function deleteUnusedModels(): Promise<void> {
     }
     const cache = await caches.open(MODEL_CACHE);
     for (const { url } of await cache.keys()) {
-      if (new URL(url).host === 'huggingface.co' && !on.some((kind) => url.includes(`/${MODELS[kind].id}/`))) await cache.delete(url);
+      if (new URL(url).host === 'huggingface.co' && !on.some((kind) => url.includes(`/${MODELS[kind].id}/`))) {
+        await cache.delete(url);
+      }
     }
   } catch {
     // They only take up space

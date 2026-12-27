@@ -1,8 +1,9 @@
 import { MODELS, type ModelKind, type ModelSpec } from './pictureModels';
 
 /**
- * Runs an image model on pictures, away from the page so scrolling stays smooth.
- * The library and the model are fetched only when this worker is told to load, and the browser keeps them.
+ * Runs an image model on pictures or video-frame blobs, away from the page so scrolling stays smooth.
+ * The library and the model are fetched only when this worker is told to load, and the browser keeps them
+ * inside the "transformers-cache" CacheStorage bucket.
  */
 const LIBRARY = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
 
@@ -16,12 +17,16 @@ interface Library {
 }
 type Loaders = Record<ModelSpec['loader'], { from_pretrained(id: string, options: Record<string, unknown>): Promise<Model> }>;
 
-export type PictureRequest = { load: Device; kind: ModelKind } | { id: number; url: string };
+export type PictureRequest =
+  | { load: Device; kind: ModelKind }
+  | { id: number; url: string }
+  | { id: number; blob: Blob };
+
 export type PictureReply =
   | { loaded: true }
   | { loadError: string }
   | { percent: number }
-  | { id: number; numbers?: Float32Array };
+  | { id: number; numbers?: Float32Array; embedding?: Float32Array };
 
 let library: Library;
 let model: Model;
@@ -29,7 +34,8 @@ let spec: ModelSpec;
 /** The model takes one picture at a time. */
 let turn: Promise<unknown> = Promise.resolve();
 
-const say = (reply: PictureReply) => self.postMessage(reply);
+const say = (reply: PictureReply, transfer?: Transferable[]) =>
+  transfer?.length ? self.postMessage(reply, { transfer }) : self.postMessage(reply);
 
 /** Hosts that do not let this page read their pictures. Reddit's refuses pages on "localhost", for one. */
 const closedHosts = new Set<string>();
@@ -45,7 +51,6 @@ async function throughServer<T>(work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } finally {
-    // The place goes straight to the next in line
     const next = inLine.shift();
     if (next) next();
     else atServer -= 1;
@@ -67,7 +72,6 @@ async function fetchPicture(url: string): Promise<Blob> {
     try {
       return await ask(url, PATIENCE_MS.direct);
     } catch (e) {
-      // Only a refusal is a TypeError. A picture that is gone or slow is no better by another way
       if (!(e instanceof TypeError)) throw e;
       closedHosts.add(host);
     }
@@ -76,9 +80,9 @@ async function fetchPicture(url: string): Promise<Blob> {
   return throughServer(() => ask(`/api/download-media?url=${encodeURIComponent(url)}`, PATIENCE_MS.server));
 }
 
-/** The picture as the model wants it: red, then green, then blue. */
-async function toPixels(picture: ImageBitmapSource): Promise<Float32Array> {
-  const { size, crop, mean, spread } = spec;
+/** Converts an image bitmap into the exact tensor layout, channel order (RGB or BGR), and range expected by `spec`. */
+async function toPixels(picture: ImageBitmapSource): Promise<{ data: Float32Array; dims: number[] }> {
+  const { size, crop, layout, bgr, scale255, mean, spread } = spec;
   const bitmap = await createImageBitmap(picture);
   const fit = crop ? Math.max : Math.min;
   const scale = fit(size / bitmap.width, size / bitmap.height);
@@ -89,21 +93,65 @@ async function toPixels(picture: ImageBitmapSource): Promise<Float32Array> {
   const [w, h] = [bitmap.width * scale, bitmap.height * scale];
   canvas.drawImage(bitmap, (size - w) / 2, (size - h) / 2, w, h);
   bitmap.close();
+
   const { data } = canvas.getImageData(0, 0, size, size);
   const count = size * size;
   const out = new Float32Array(3 * count);
-  for (let i = 0; i < count; i += 1) {
-    for (let c = 0; c < 3; c += 1) out[c * count + i] = (data[i * 4 + c] / 255 - mean[c]) / spread[c];
+
+  if (layout === 'nhwc') {
+    for (let i = 0; i < count; i += 1) {
+      const r = data[i * 4 + 0];
+      const g = data[i * 4 + 1];
+      const b = data[i * 4 + 2];
+      if (scale255) {
+        out[i * 3 + 0] = bgr ? b : r;
+        out[i * 3 + 1] = g;
+        out[i * 3 + 2] = bgr ? r : b;
+      } else {
+        const c0 = bgr ? b : r;
+        const c1 = g;
+        const c2 = bgr ? r : b;
+        out[i * 3 + 0] = (c0 / 255 - mean[0]) / spread[0];
+        out[i * 3 + 1] = (c1 / 255 - mean[1]) / spread[1];
+        out[i * 3 + 2] = (c2 / 255 - mean[2]) / spread[2];
+      }
+    }
+    return { data: out, dims: [1, size, size, 3] };
   }
-  return out;
+
+  // NCHW layout: [1, 3, size, size]
+  for (let i = 0; i < count; i += 1) {
+    for (let c = 0; c < 3; c += 1) {
+      const ch = bgr ? 2 - c : c;
+      out[c * count + i] = scale255 ? data[i * 4 + ch] : (data[i * 4 + ch] / 255 - mean[c]) / spread[c];
+    }
+  }
+  return { data: out, dims: [1, 3, size, size] };
 }
 
-async function toNumbers(pixels: Float32Array): Promise<Float32Array> {
-  const { input, output, size } = spec;
-  const answer = await model({ [input]: new library.Tensor('float32', pixels, [1, 3, size, size]) });
-  const numbers = Float32Array.from((output ? answer[output] : Object.values(answer)[0]).data);
-  if (!numbers.some((n) => n !== 0) || !numbers.every(Number.isFinite)) throw new Error('The model gave no usable answer.');
-  return numbers;
+async function toNumbers(pixels: { data: Float32Array; dims: number[] }): Promise<{ numbers: Float32Array; embedding?: Float32Array }> {
+  const { input, output, embeddingOutput } = spec;
+  const answer = await model({ [input]: new library.Tensor('float32', pixels.data, pixels.dims) });
+  const primaryTensor = output && answer[output] ? answer[output] : Object.values(answer)[0];
+  const numbers = Float32Array.from(primaryTensor.data);
+  if (!numbers.some((n) => n !== 0) || !numbers.every(Number.isFinite)) {
+    throw new Error('The model gave no usable answer.');
+  }
+
+  let embedding: Float32Array | undefined;
+  if (embeddingOutput && answer[embeddingOutput]) {
+    const rawEmb = Float32Array.from(answer[embeddingOutput].data);
+    if (rawEmb.some((n) => n !== 0) && rawEmb.every(Number.isFinite)) {
+      // L2-normalize embedding once
+      let sumSq = 0;
+      for (let i = 0; i < rawEmb.length; i += 1) sumSq += rawEmb[i] * rawEmb[i];
+      const norm = Math.sqrt(sumSq) || 1;
+      for (let i = 0; i < rawEmb.length; i += 1) rawEmb[i] /= norm;
+      embedding = rawEmb;
+    }
+  }
+
+  return { numbers, embedding };
 }
 
 async function load(kind: ModelKind, device: Device): Promise<void> {
@@ -124,7 +172,7 @@ async function load(kind: ModelKind, device: Device): Promise<void> {
       say({ percent });
     },
   });
-  // The first picture is slow and shows whether the graphics chip can do it at all
+  // Warm up on a synthetic image to confirm GPU/WASM execution works cleanly
   const canvas = new OffscreenCanvas(spec.size, spec.size);
   canvas.getContext('2d')!.fillRect(20, 20, 90, 90);
   await toNumbers(await toPixels(canvas.transferToImageBitmap()));
@@ -139,10 +187,14 @@ self.onmessage = async ({ data }: MessageEvent<PictureRequest>) => {
     return;
   }
   try {
-    const pixels = await toPixels(await fetchPicture(data.url));
+    const source = 'blob' in data ? data.blob : await fetchPicture(data.url);
+    const pixels = await toPixels(source);
     const mine = turn.then(() => toNumbers(pixels));
     turn = mine.catch(() => {});
-    say({ id: data.id, numbers: await mine });
+    const res = await mine;
+    const transfer: Transferable[] = [res.numbers.buffer];
+    if (res.embedding) transfer.push(res.embedding.buffer);
+    say({ id: data.id, numbers: res.numbers, embedding: res.embedding }, transfer);
   } catch {
     say({ id: data.id });
   }
