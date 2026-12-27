@@ -39,6 +39,7 @@ import {
 import { isNativeCapacitor } from '../core/apiClient';
 import { AppLink } from './AppLink';
 import { sectionPath } from '../core/appLinks';
+import { resolveGroupOrComboName } from '../core/feedGroups';
 import { formatNavEntryLabel } from '../core/navHistory';
 import { normalizeSubKey } from '../core/ranking';
 import { usePostFilter } from '../hooks/usePostFilter';
@@ -103,6 +104,7 @@ export function TopBar() {
     setQuickScrollOpen,
     setMobileSheetOpen,
     feeds,
+    feedGroups,
     activeFeedId,
     activeSubreddit,
     activeUserPage,
@@ -234,7 +236,7 @@ export function TopBar() {
     if (activeFeedId === 'reddit-home') return 'Reddit Home';
     if (activeFeedId === 'global-popular') return 'r/popular';
     if (activeFeedId === 'global-all') return 'r/all';
-    return feeds.find((f) => f.id === activeFeedId)?.name || 'Feed';
+    return resolveGroupOrComboName(activeFeedId, feeds, feedGroups) || feeds.find((f) => f.id === activeFeedId)?.name || 'Feed';
   })();
 
   const { active: filterActive, activeCount: activeFilterCount } = usePostFilter();
@@ -265,7 +267,10 @@ export function TopBar() {
 
   const activeMultiFeed =
     !activeSubreddit
-      ? feeds.find((f) => f.id === activeFeedId && (f.kind === 'multi' || f.kind === 'custom')) || null
+      ? feeds.find((f) => f.id === activeFeedId && (f.kind === 'multi' || f.kind === 'custom')) ||
+        (resolveGroupOrComboName(activeFeedId, feeds, feedGroups)
+          ? { id: activeFeedId, name: resolveGroupOrComboName(activeFeedId, feeds, feedGroups)!, subreddits: [] as string[], kind: 'custom' as const }
+          : null)
       : null;
 
   const activePreset = EXPERIENCE_PRESETS.find(

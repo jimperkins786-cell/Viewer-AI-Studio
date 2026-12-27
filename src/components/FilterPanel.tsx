@@ -24,6 +24,7 @@ import {
 import type { MediaTypeToken, NsfwFilter, TimeWindow, VideoDurationFilter } from '../core/types';
 import { usePostFilter } from '../hooks/usePostFilter';
 import { useViewerStore } from '../store/viewerStore';
+import { resolveGroupOrComboSubs } from '../core/feedGroups';
 
 const RATINGS: Array<{ id: NsfwFilter; label: string }> = [
   { id: 'all', label: 'All posts' },
@@ -146,6 +147,7 @@ function OpenFilterPanel() {
     activeSubreddit,
     activeFeedId,
     feeds,
+    feedGroups,
     sortMode,
     timeWindow,
     setTimeWindow,
@@ -201,9 +203,11 @@ function OpenFilterPanel() {
   const flairSub = section === 'feed' ? activeSubreddit : null;
   const activeMultiSubs = useMemo(() => {
     if (section !== 'feed' || activeSubreddit) return [];
+    const grouped = resolveGroupOrComboSubs(activeFeedId, feeds, feedGroups);
+    if (grouped) return grouped.subreddits;
     const found = feeds.find((f) => f.id === activeFeedId);
     return found?.subreddits || [];
-  }, [section, activeSubreddit, feeds, activeFeedId]);
+  }, [section, activeSubreddit, feeds, feedGroups, activeFeedId]);
   const listed = flairSub ? subFlairs[flairSub] : undefined;
 
   useEffect(() => {

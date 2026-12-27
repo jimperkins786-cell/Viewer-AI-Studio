@@ -5,6 +5,14 @@ import { createSuggestions, EMPTY_SUGGEST, type SuggestState, type SuggestTrailE
 import type { SavedSuggestMix, SuggestOptions, SuggestPresetId, TagRuleState } from '../core/similarityEngine';
 import { feedPath, parseAppPath, postPath, sectionPath, subPath, userPath, type AppPlace } from '../core/appLinks';
 import {
+  isComboFeedId,
+  isGroupFeedId,
+  makeComboFeedId,
+  reorderGroupsList,
+  resolveGroupOrComboName,
+  resolveGroupOrComboSubs,
+} from '../core/feedGroups';
+import {
   captureLiveVideoTimes,
   createTabId,
   detectDuplicateBoot,
@@ -197,6 +205,7 @@ import {
   type AccountInfo,
   type AppSection,
   type FeedConfig,
+  type FeedGroup,
   type FilterPreset,
   type LibraryTab,
   type MediaFilter,
@@ -693,6 +702,7 @@ export interface CommandSearchPreset {
 interface StoredLocalPrefs {
   weightsBySub: Record<string, number>;
   weightSets?: WeightSet[];
+  feedGroups?: FeedGroup[];
   customFeeds: FeedConfig[];
   activeFeedId: string;
   readPostIds: string[];
@@ -738,6 +748,7 @@ function prefsValuesOf(state: ViewerStoreState): PrefsValues {
     settings: state.settings as unknown as Record<string, unknown>,
     weightsBySub: state.weightsBySub,
     weightSets: state.weightSets,
+    feedGroups: state.feedGroups,
     feeds: state.feeds,
     readPostIds: state.readPostIds,
     searchHistory: state.searchHistory,
@@ -785,6 +796,7 @@ function mergeRemotePrefsIntoState(
   }
   if (patch.weightsBySub) next.weightsBySub = patch.weightsBySub;
   if (patch.weightSets) next.weightSets = patch.weightSets;
+  if (patch.feedGroups) next.feedGroups = patch.feedGroups;
   if (patch.readPostIds) {
     // Additive union: Firestore's 1,500 cap must NEVER erase older local read history
     const combined = Array.from(new Set([...state.readPostIds, ...patch.readPostIds]));
@@ -864,10 +876,19 @@ function scheduleDurableLedgerSave(): void {
 /** Merges a remote copy into the store. Leaves the state alone when it brings nothing new. */
 function absorbPrefs(remotePrefs: PersistedPrefsPayload): void {
   const st = useViewerStore.getState();
+  const prevSubs =
+    st.section === 'feed' && !st.activeSubreddit && (isGroupFeedId(st.activeFeedId) || isComboFeedId(st.activeFeedId))
+      ? subsOfFeed(st, st.activeFeedId, null)
+      : null;
   const patch = mergeRemotePrefsIntoState(st, remotePrefs);
   if (Object.keys(patch).length > 0) {
     st.runWithoutUndo(() => useViewerStore.setState(patch));
     scheduleDurableLedgerSave();
+    if (prevSubs !== null && patch.feedGroups) {
+      const nextSt = useViewerStore.getState();
+      const nextSubs = subsOfFeed(nextSt, nextSt.activeFeedId, null);
+      if (nextSubs.length !== prevSubs.length) void nextSt.loadActiveFeed(false);
+    }
   }
   scheduleLocalPrefsWrite();
 }
@@ -1688,6 +1709,11 @@ const initialWeightSets: WeightSet[] = Array.isArray(initialLocal.weightSets)
   : Array.from(initialKnownReplica.regs.wset)
       .filter(([, reg]) => reg.v !== undefined)
       .map(([id, reg]) => ({ ...(reg.v as WeightSet), id }));
+const initialFeedGroups: FeedGroup[] = Array.isArray(initialLocal.feedGroups)
+  ? initialLocal.feedGroups
+  : Array.from(initialKnownReplica.regs.group)
+      .filter(([, reg]) => reg.v !== undefined)
+      .map(([id, reg]) => ({ ...(reg.v as FeedGroup), id }));
 const initialFeeds: FeedConfig[] =
   initialLocal.customFeeds && initialLocal.customFeeds.length > 0
     ? initialLocal.customFeeds
@@ -1699,6 +1725,7 @@ const prefsTracker = new PrefsTracker(
     settings: initialSettings as unknown as Record<string, unknown>,
     weightsBySub: initialLocal.weightsBySub || {},
     weightSets: initialWeightSets,
+    feedGroups: initialFeedGroups,
     feeds: initialFeeds,
     readPostIds: initialLocal.readPostIds || [],
     searchHistory: initialSearchHistory,
@@ -1897,6 +1924,7 @@ export interface ViewerStoreState {
   // Lightweight persisted prefs
   weightsBySub: Record<string, number>;
   weightSets: WeightSet[];
+  feedGroups: FeedGroup[];
   historicalMedians: Record<string, number>;
   readPostIds: Set<string>;
   searchHistory: SearchHistoryEntry[];
@@ -2160,6 +2188,12 @@ export interface ViewerStoreState {
   addSubToFeed: (feedId: string, sub: string) => void;
   removeSubFromFeed: (feedId: string, sub: string) => void;
   syncFeedToRedditMulti: (feedId: string) => Promise<void>;
+  createFeedGroup: (name: string, feedIds?: string[]) => FeedGroup | null;
+  renameFeedGroup: (groupId: string, name: string) => void;
+  deleteFeedGroup: (groupId: string) => void;
+  reorderFeedGroups: (fromIndex: number, toIndex: number) => void;
+  toggleFeedInGroup: (groupId: string, feedId: string) => void;
+  browseMultipleFeeds: (feedIds: string[]) => void;
 
   // Authoritative bidirectional Reddit actions (optimistic + outbox + rollback)
   votePost: (post: RedditPost, dir: 1 | -1) => Promise<void>;
@@ -2278,6 +2312,8 @@ function feedDisplayName(st: ViewerStoreState, feedId: string): string {
   if (feedId === 'reddit-home') return 'Home';
   if (feedId === 'global-popular') return 'r/popular';
   if (feedId === 'global-all') return 'r/all';
+  const groupOrCombo = resolveGroupOrComboName(feedId, st.feeds, st.feedGroups);
+  if (groupOrCombo) return groupOrCombo;
   return st.feeds.find((f) => f.id === feedId)?.name || feedId;
 }
 
@@ -2291,6 +2327,8 @@ function subsOfFeed(st: ViewerStoreState, feedId: string, subreddit: string | nu
       .filter(Boolean);
     return own.length > 0 ? Array.from(new Set(own)) : STARTER_FEEDS[0].subreddits;
   }
+  const grouped = resolveGroupOrComboSubs(feedId, st.feeds, st.feedGroups);
+  if (grouped) return grouped.subreddits;
   const found = st.feeds.find((f) => f.id === feedId);
   return found && found.subreddits.length > 0 ? found.subreddits : STARTER_FEEDS[0].subreddits;
 }
@@ -3182,6 +3220,7 @@ const store = create<ViewerStoreState>((set, get) => ({
 
   weightsBySub: initialLocal.weightsBySub || {},
   weightSets: initialWeightSets,
+  feedGroups: initialFeedGroups,
   // Clean V2 solo-only medians (drops legacy grouped-fetch medians that were inflated 1.45x-4x)
   historicalMedians: initialDurable.historicalMediansV2 || {},
   readPostIds: new Set<string>([
@@ -3770,6 +3809,12 @@ const store = create<ViewerStoreState>((set, get) => ({
   },
 
   hydrateAccount: (info) => {
+    const beforeSt = get();
+    const watchGroupReload =
+      beforeSt.section === 'feed' &&
+      !beforeSt.activeSubreddit &&
+      (isGroupFeedId(beforeSt.activeFeedId) || isComboFeedId(beforeSt.activeFeedId));
+    const prevGroupSubs = watchGroupReload ? subsOfFeed(beforeSt, beforeSt.activeFeedId, null) : [];
     set((state) => {
       const reconciledSubs = reconcileSubscriptions(info.subscribedSubs, state.outbox);
       const reconciledFeeds = info.connected
@@ -3800,6 +3845,13 @@ const store = create<ViewerStoreState>((set, get) => ({
         syncingAccount: false,
       };
     });
+    if (watchGroupReload) {
+      const afterSt = get();
+      const nextGroupSubs = subsOfFeed(afterSt, afterSt.activeFeedId, null);
+      if (nextGroupSubs.length !== prevGroupSubs.length) {
+        void afterSt.loadActiveFeed(false);
+      }
+    }
   },
 
   syncAccount: async (forceRefresh = false) => {
@@ -3951,21 +4003,27 @@ const store = create<ViewerStoreState>((set, get) => ({
 
     if (mode === 'multireddit') {
       const activeFeed = st.feeds.find((f) => f.id === st.activeFeedId);
+      const activeGroupOrCombo = resolveGroupOrComboSubs(st.activeFeedId, st.feeds, st.feedGroups);
       const rawPool = Array.from(
-        new Set((activeFeed?.subreddits || []).map(normalizeSubKey).filter(Boolean)),
+        new Set(
+          (activeGroupOrCombo ? activeGroupOrCombo.subreddits : activeFeed?.subreddits || [])
+            .map(normalizeSubKey)
+            .filter(Boolean),
+        ),
       );
       const pool = currentSub && rawPool.length > 1 ? rawPool.filter((s) => s !== currentSub) : rawPool;
       if (pool.length === 0) {
-        get().pushToast({ message: 'Select a multireddit or custom feed first.', tone: 'info' });
+        get().pushToast({ message: 'Select a multireddit, group, or custom feed first.', tone: 'info' });
         return;
       }
+      const sourceLabel = feedDisplayName(st, st.activeFeedId);
       const pick = pool[Math.floor(Math.random() * pool.length)];
       if (pick.startsWith('u_')) {
         get().expandUserProfileToPage(pick.slice(2));
-        get().pushToast({ message: `Random from ${activeFeed?.name || 'feed'} → u/${pick.slice(2)}`, tone: 'info' });
+        get().pushToast({ message: `Random from ${sourceLabel} → u/${pick.slice(2)}`, tone: 'info' });
       } else {
         await get().openSubreddit(pick);
-        get().pushToast({ message: `Random from ${activeFeed?.name || 'feed'} → r/${pick}`, tone: 'info' });
+        get().pushToast({ message: `Random from ${sourceLabel} → r/${pick}`, tone: 'info' });
       }
       return;
     }
@@ -4949,7 +5007,7 @@ const store = create<ViewerStoreState>((set, get) => ({
   getActiveSubreddits: () => {
     const st = get();
     return memoActiveSubs(
-      [st.activeFeedId, st.activeSubreddit, st.feeds, st.account.subscribedSubs, st.followedUsers],
+      [st.activeFeedId, st.activeSubreddit, st.feeds, st.feedGroups, st.account.subscribedSubs, st.followedUsers],
       () => subsOfFeed(st, st.activeFeedId, st.activeSubreddit),
     );
   },
@@ -6578,6 +6636,89 @@ const store = create<ViewerStoreState>((set, get) => ({
     }
   },
 
+  createFeedGroup: (name, feedIds = []) => {
+    const trimmed = name.trim().slice(0, 120);
+    if (!trimmed) return null;
+    const uniqueIds = Array.from(new Set(feedIds.map((id) => id.trim()).filter(Boolean)));
+    const group: FeedGroup = {
+      id: `group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: trimmed,
+      feedIds: uniqueIds,
+      updatedAt: Date.now(),
+    };
+    set((state) => ({ feedGroups: [...state.feedGroups, group] }));
+    persistLightweightPrefs(get());
+    get().pushToast({ message: `Created group "${trimmed}".`, tone: 'success' });
+    return group;
+  },
+
+  renameFeedGroup: (groupId, name) => {
+    const trimmed = name.trim().slice(0, 120);
+    if (!trimmed) return;
+    set((state) => ({
+      feedGroups: state.feedGroups.map((g) =>
+        g.id === groupId ? { ...g, name: trimmed, updatedAt: Date.now() } : g,
+      ),
+    }));
+    persistLightweightPrefs(get());
+  },
+
+  deleteFeedGroup: (groupId) => {
+    const st = get();
+    const target = st.feedGroups.find((g) => g.id === groupId);
+    if (!target) return;
+    const wasActive = st.activeFeedId === groupId;
+    const wasVisible = wasActive && st.section === 'feed' && !st.activeSubreddit;
+    const fallbackFeedId = st.account.connected
+      ? 'reddit-home'
+      : st.feeds[0]?.id || 'global-popular';
+    set((state) => ({
+      feedGroups: state.feedGroups.filter((g) => g.id !== groupId),
+      activeFeedId: state.activeFeedId === groupId ? fallbackFeedId : state.activeFeedId,
+    }));
+    persistLightweightPrefs(get());
+    if (wasVisible) void get().loadActiveFeed(false);
+    get().pushToast({ message: `Deleted group "${target.name}" (feeds kept).`, tone: 'info' });
+  },
+
+  reorderFeedGroups: (fromIndex, toIndex) => {
+    set((state) => ({
+      feedGroups: reorderGroupsList(state.feedGroups, fromIndex, toIndex),
+    }));
+    persistLightweightPrefs(get());
+  },
+
+  toggleFeedInGroup: (groupId, feedId) => {
+    const cleanId = feedId.trim();
+    if (!cleanId) return;
+    set((state) => ({
+      feedGroups: state.feedGroups.map((g) => {
+        if (g.id !== groupId) return g;
+        const has = g.feedIds.includes(cleanId);
+        return {
+          ...g,
+          feedIds: has ? g.feedIds.filter((id) => id !== cleanId) : [...g.feedIds, cleanId],
+          updatedAt: Date.now(),
+        };
+      }),
+    }));
+    persistLightweightPrefs(get());
+    const st = get();
+    if (st.section === 'feed' && !st.activeSubreddit && st.activeFeedId === groupId) {
+      void st.loadActiveFeed(false);
+    }
+  },
+
+  browseMultipleFeeds: (feedIds) => {
+    const unique = Array.from(new Set(feedIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return;
+    if (unique.length === 1) {
+      get().selectFeed(unique[0]);
+      return;
+    }
+    get().selectFeed(makeComboFeedId(unique));
+  },
+
   votePost: async (post, dir) => {
     if (post.origin) return;
     const current = get().entities[post.fullName] || originalOf(post);
@@ -6972,6 +7113,7 @@ const store = create<ViewerStoreState>((set, get) => ({
         exportedAt: new Date().toISOString(),
         weightsBySub: st.weightsBySub,
         weightSets: st.weightSets,
+        feedGroups: st.feedGroups,
         customFeeds: st.feeds.filter((f) => f.kind === 'custom'),
         settings: st.settings,
         searchHistory: st.searchHistory,
@@ -7001,6 +7143,7 @@ const store = create<ViewerStoreState>((set, get) => ({
         return {
           weightsBySub: { ...state.weightsBySub, ...(parsed.weightsBySub || {}) },
           weightSets: Array.isArray(parsed.weightSets) ? parsed.weightSets : state.weightSets,
+          feedGroups: Array.isArray(parsed.feedGroups) ? parsed.feedGroups : state.feedGroups,
           feeds: [...existingMultis, ...importedCustom],
           settings: nextSettings,
           searchHistory: Array.isArray(parsed.searchHistory)

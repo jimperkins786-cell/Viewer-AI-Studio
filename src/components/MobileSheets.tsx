@@ -38,6 +38,7 @@ import {
   stepUiScale,
 } from '../core/uiScale';
 import { useViewerStore } from '../store/viewerStore';
+import { resolveGroupOrComboName } from '../core/feedGroups';
 import { LeftNavRail } from './LeftNavRail';
 import { BalancesDrawer } from './BalancesDrawer';
 
@@ -74,6 +75,7 @@ export function MobileSheets() {
     resetAlgorithmOrder,
     applyTopAllTimeStandard,
     feeds,
+    feedGroups,
     activeFeedId,
     activeSubreddit,
     setQuickScrollOpen,
@@ -98,7 +100,10 @@ export function MobileSheets() {
 
   const activeMultiFeed =
     !activeSubreddit
-      ? feeds.find((f) => f.id === activeFeedId && (f.kind === 'multi' || f.kind === 'custom')) || null
+      ? feeds.find((f) => f.id === activeFeedId && (f.kind === 'multi' || f.kind === 'custom')) ||
+        (resolveGroupOrComboName(activeFeedId, feeds, feedGroups)
+          ? { id: activeFeedId, name: resolveGroupOrComboName(activeFeedId, feeds, feedGroups)!, subreddits: [] as string[], kind: 'custom' as const }
+          : null)
       : null;
 
   const readCountInFeed = getRankedFeedPosts().filter((p) => readPostIds.has(p.id)).length;

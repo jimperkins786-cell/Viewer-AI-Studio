@@ -1,18 +1,23 @@
 import React, { useMemo, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   BarChart3,
   Bookmark,
   Check,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Compass,
   Flame,
+  Folder,
   FolderPlus,
   Hash,
   History,
   Home,
   Inbox,
   Layers,
+  ListPlus,
   Lock,
   Moon,
   Pencil,
@@ -22,6 +27,7 @@ import {
   Settings,
   Shuffle,
   Smartphone,
+  Square,
   Sun,
   Trash2,
   User,
@@ -36,6 +42,7 @@ import { newFromCreators, useViewerStore } from '../store/viewerStore';
 import { PWAInstallButton } from './PWAInstallButton';
 import { AppLink } from './AppLink';
 import { feedPath, sectionPath, subPath, userPath } from '../core/appLinks';
+import { resolveMemberFeeds } from '../core/feedGroups';
 import { formatSavedSearchScopeBadge } from '../core/savedSearches';
 
 interface LeftNavRailProps {
@@ -45,6 +52,7 @@ interface LeftNavRailProps {
 
 type SidebarSectionKey =
   | 'redditFeeds'
+  | 'feedGroups'
   | 'multireddits'
   | 'equalizedFeeds'
   | 'savedMixes'
@@ -53,10 +61,22 @@ type SidebarSectionKey =
   | 'followedUsers';
 
 const SIDEBAR_COLLAPSE_KEY = 'viewer_sidebar_collapsed_v1';
+const GROUP_COLLAPSE_KEY = 'viewer_group_collapsed_v1';
+
+function loadCollapsedGroups(): Record<string, boolean> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(GROUP_COLLAPSE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
 
 function loadCollapsedSections(): Record<SidebarSectionKey, boolean> {
   const defaults: Record<SidebarSectionKey, boolean> = {
     redditFeeds: false,
+    feedGroups: false,
     multireddits: false,
     equalizedFeeds: false,
     savedMixes: false,
@@ -82,6 +102,7 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
     syncingAccount,
     syncAccount,
     feeds,
+    feedGroups,
     activeFeedId,
     activeSubreddit,
     activeUserPage,
@@ -94,6 +115,12 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
     createCustomFeed,
     renameFeed,
     deleteCustomFeed,
+    createFeedGroup,
+    renameFeedGroup,
+    deleteFeedGroup,
+    reorderFeedGroups,
+    toggleFeedInGroup,
+    browseMultipleFeeds,
     followedUsers,
     settings,
     activeWorkspace,
@@ -132,6 +159,15 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
   const [renamingFeedId, setRenamingFeedId] = useState<string | null>(null);
   const [renameFeedText, setRenameFeedText] = useState('');
   const [confirmDeleteFeedId, setConfirmDeleteFeedId] = useState<string | null>(null);
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupFeedIds, setNewGroupFeedIds] = useState<string[]>([]);
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
+  const [renameGroupText, setRenameGroupText] = useState('');
+  const [editingGroupMembersId, setEditingGroupMembersId] = useState<string | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(loadCollapsedGroups);
+  const [pickingMulti, setPickingMulti] = useState(false);
+  const [pickedFeedIds, setPickedFeedIds] = useState<string[]>([]);
   const [collapsed, setCollapsed] = useState<Record<SidebarSectionKey, boolean>>(loadCollapsedSections);
   const [subFilterQuery, setSubFilterQuery] = useState('');
   const [userFilterQuery, setUserFilterQuery] = useState('');
@@ -179,6 +215,46 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
 
   const multiFeeds = feeds.filter((f) => f.kind === 'multi');
   const customFeeds = feeds.filter((f) => f.kind === 'custom');
+  const allGroupableFeeds = useMemo(() => [...multiFeeds, ...customFeeds], [multiFeeds, customFeeds]);
+  const groupedFeedIdSet = useMemo(
+    () => new Set(feedGroups.flatMap((g) => g.feedIds)),
+    [feedGroups],
+  );
+  const ungroupedMultiFeeds = useMemo(
+    () => multiFeeds.filter((f) => !groupedFeedIdSet.has(f.id)),
+    [multiFeeds, groupedFeedIdSet],
+  );
+  const ungroupedCustomFeeds = useMemo(
+    () => customFeeds.filter((f) => !groupedFeedIdSet.has(f.id)),
+    [customFeeds, groupedFeedIdSet],
+  );
+
+  const toggleGroupCollapsed = (groupId: string) => {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [groupId]: !prev[groupId] };
+      try {
+        window.localStorage.setItem(GROUP_COLLAPSE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleCreateGroup = (e: React.FormEvent) => {
+    e.preventDefault();
+    const created = createFeedGroup(newGroupName, newGroupFeedIds);
+    if (!created) return;
+    setNewGroupName('');
+    setNewGroupFeedIds([]);
+    setCreatingGroup(false);
+  };
+
+  const togglePickedFeed = (feedId: string) => {
+    setPickedFeedIds((prev) =>
+      prev.includes(feedId) ? prev.filter((id) => id !== feedId) : [...prev, feedId],
+    );
+  };
 
   const filteredSubscribedSubs = useMemo(() => {
     const q = subFilterQuery.trim().toLowerCase().replace(/^\/?r\//i, '');
@@ -646,8 +722,461 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
           )}
         </div>
 
-        {/* Synced Multireddits (Collapsible) */}
-        {multiFeeds.length > 0 && (
+        {/* Feed Groups & Browse Several Feeds Together */}
+        {allGroupableFeeds.length > 0 && (
+          <div data-testid="sidebar-feed-groups-section">
+            <div className="px-2 mb-1 flex items-center justify-between gap-1">
+              <button
+                type="button"
+                onClick={() => toggleSection('feedGroups')}
+                aria-expanded={!collapsed.feedGroups}
+                data-testid="sidebar-toggle-feedGroups"
+                className="flex-1 flex items-center gap-1.5 px-1 py-1 rounded text-xs font-semibold hover:bg-[var(--bg-hover)] text-left"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {collapsed.feedGroups ? (
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>Groups</span>
+                {feedGroups.length > 0 && (
+                  <span className="font-mono-tabular text-[11px] ml-auto pr-1">
+                    {feedGroups.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (collapsed.feedGroups) toggleSection('feedGroups');
+                  setCreatingGroup(false);
+                  setPickingMulti((v) => !v);
+                  setPickedFeedIds([]);
+                }}
+                aria-pressed={pickingMulti}
+                aria-label="Browse multiple feeds together"
+                title="Pick several feeds to browse together"
+                data-testid="multi-browse-toggle-btn"
+                className="p-1 rounded hover:bg-[var(--bg-hover)]"
+                style={{ color: pickingMulti ? 'var(--accent)' : 'var(--text-secondary)' }}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (collapsed.feedGroups) toggleSection('feedGroups');
+                  setPickingMulti(false);
+                  setCreatingGroup((v) => !v);
+                }}
+                aria-label="Create feed group"
+                title="Create feed group"
+                data-testid="create-group-toggle-btn"
+                className="p-1 rounded hover:bg-[var(--bg-hover)]"
+                style={{ color: creatingGroup ? 'var(--accent)' : 'var(--text-secondary)' }}
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {!collapsed.feedGroups && (
+              <div className="space-y-1">
+                {/* Ad-hoc multi-browse picker */}
+                {pickingMulti && (
+                  <div
+                    data-testid="multi-browse-picker"
+                    className="mb-2 p-2.5 rounded-lg border space-y-2"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-strong)',
+                    }}
+                  >
+                    <div className="text-[11px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                      Pick feeds to browse together
+                    </div>
+                    <div className="space-y-0.5 max-h-[160px] overflow-y-auto">
+                      {allGroupableFeeds.map((f) => {
+                        const checked = pickedFeedIds.includes(f.id);
+                        return (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => togglePickedFeed(f.id)}
+                            aria-pressed={checked}
+                            data-testid={`multi-browse-option-${f.id}`}
+                            className="w-full flex items-center gap-2 px-1.5 py-1 rounded text-xs text-left hover:bg-[var(--bg-hover)]"
+                            style={{ color: checked ? 'var(--accent)' : 'var(--text-primary)' }}
+                          >
+                            {checked ? (
+                              <CheckSquare className="w-3.5 h-3.5 shrink-0" />
+                            ) : (
+                              <Square className="w-3.5 h-3.5 shrink-0 opacity-60" />
+                            )}
+                            <span className="truncate flex-1">{f.name}</span>
+                            <span className="font-mono-tabular text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                              {f.subreddits.length}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={pickedFeedIds.length === 0}
+                        onClick={() => {
+                          browseMultipleFeeds(pickedFeedIds);
+                          setPickingMulti(false);
+                          setPickedFeedIds([]);
+                          onCloseMobile?.();
+                        }}
+                        data-testid="multi-browse-go-btn"
+                        className="flex-1 py-1.5 text-xs font-semibold rounded disabled:opacity-40"
+                        style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+                      >
+                        Browse ({pickedFeedIds.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPickingMulti(false);
+                          setPickedFeedIds([]);
+                        }}
+                        className="px-2 py-1.5 text-xs rounded hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Create new named group */}
+                {creatingGroup && (
+                  <form
+                    onSubmit={handleCreateGroup}
+                    data-testid="create-group-form"
+                    className="mb-2 p-2.5 rounded-lg space-y-2 border"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={newGroupName}
+                      onChange={(e) => setNewGroupName(e.target.value)}
+                      placeholder="Group name"
+                      aria-label="New group name"
+                      data-testid="new-group-name-input"
+                      autoFocus
+                      className="w-full px-2.5 py-1.5 text-xs rounded border bg-transparent"
+                      style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    />
+                    <div className="space-y-0.5 max-h-[120px] overflow-y-auto">
+                      {allGroupableFeeds.map((f) => {
+                        const checked = newGroupFeedIds.includes(f.id);
+                        return (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() =>
+                              setNewGroupFeedIds((prev) =>
+                                prev.includes(f.id) ? prev.filter((id) => id !== f.id) : [...prev, f.id],
+                              )
+                            }
+                            aria-pressed={checked}
+                            className="w-full flex items-center gap-2 px-1.5 py-1 rounded text-xs text-left hover:bg-[var(--bg-hover)]"
+                            style={{ color: checked ? 'var(--accent)' : 'var(--text-primary)' }}
+                          >
+                            {checked ? (
+                              <CheckSquare className="w-3.5 h-3.5 shrink-0" />
+                            ) : (
+                              <Square className="w-3.5 h-3.5 shrink-0 opacity-60" />
+                            )}
+                            <span className="truncate flex-1">{f.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="submit"
+                        disabled={!newGroupName.trim()}
+                        data-testid="create-group-submit-btn"
+                        className="flex-1 py-1.5 text-xs font-semibold rounded disabled:opacity-40"
+                        style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+                      >
+                        Create group
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreatingGroup(false);
+                          setNewGroupName('');
+                          setNewGroupFeedIds([]);
+                        }}
+                        className="px-2.5 py-1.5 text-xs rounded hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {/* Existing Groups */}
+                {feedGroups.map((group, idx) => {
+                  const isActive = section === 'feed' && !activeSubreddit && activeFeedId === group.id;
+                  const isGroupCollapsed = Boolean(collapsedGroups[group.id]);
+                  const resolved = resolveMemberFeeds(group.feedIds, feeds);
+                  const isRenaming = renamingGroupId === group.id;
+                  const isEditingMembers = editingGroupMembersId === group.id;
+
+                  return (
+                    <div key={group.id} data-testid={`feed-group-${group.id}`} className="space-y-0.5">
+                      {isRenaming ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!renameGroupText.trim()) return;
+                            renameFeedGroup(group.id, renameGroupText);
+                            setRenamingGroupId(null);
+                          }}
+                          className="flex items-center gap-1 px-2 py-1 rounded-lg border"
+                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                        >
+                          <input
+                            type="text"
+                            value={renameGroupText}
+                            onChange={(e) => setRenameGroupText(e.target.value)}
+                            aria-label={`Rename group ${group.name}`}
+                            autoFocus
+                            className="flex-1 min-w-0 px-1.5 py-0.5 text-xs rounded bg-transparent focus:outline-none"
+                            style={{ color: 'var(--text-primary)' }}
+                          />
+                          <button
+                            type="submit"
+                            aria-label="Save group name"
+                            className="p-1 rounded hover:bg-[var(--bg-hover)]"
+                            style={{ color: 'var(--accent)' }}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRenamingGroupId(null)}
+                            aria-label="Cancel rename"
+                            className="p-1 rounded hover:bg-[var(--bg-hover)]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleGroupCollapsed(group.id)}
+                            aria-expanded={!isGroupCollapsed}
+                            aria-label={`${isGroupCollapsed ? 'Expand' : 'Collapse'} group ${group.name}`}
+                            className="p-1 rounded hover:bg-[var(--bg-hover)] shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {isGroupCollapsed ? (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <AppLink
+                            data-prefetch-feed={group.id}
+                            to={feedPath(group.id)}
+                            onClick={() => {
+                              selectFeed(group.id);
+                              onCloseMobile?.();
+                            }}
+                            className={`flex-1 min-w-0 flex items-center justify-between gap-1.5 px-2 min-h-[36px] rounded-[var(--radius-control)] text-[13px] font-medium transition-colors text-left ${
+                              isActive ? 'font-semibold' : 'hover:bg-[var(--bg-hover)]'
+                            }`}
+                            style={{
+                              backgroundColor: isActive ? 'var(--bg-elevated)' : 'transparent',
+                              color: isActive ? 'var(--accent)' : 'var(--text-primary)',
+                            }}
+                          >
+                            <span className="flex items-center gap-2 truncate">
+                              <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                              <span className="truncate">{group.name}</span>
+                            </span>
+                            <span className="font-mono-tabular text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                              {resolved.subreddits.length}
+                            </span>
+                          </AppLink>
+                          <button
+                            type="button"
+                            onClick={() => setEditingGroupMembersId(isEditingMembers ? null : group.id)}
+                            aria-label={`Manage feeds in ${group.name}`}
+                            title="Add or remove feeds in group"
+                            className="p-1 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 focus:opacity-100 shrink-0"
+                            style={{ color: isEditingMembers ? 'var(--accent)' : 'var(--text-muted)' }}
+                          >
+                            <ListPlus className="w-3.5 h-3.5" />
+                          </button>
+                          {feedGroups.length > 1 && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => reorderFeedGroups(idx, idx - 1)}
+                                aria-label={`Move ${group.name} up`}
+                                title="Move group up"
+                                className="p-1 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 disabled:opacity-25 shrink-0"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                <ArrowUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === feedGroups.length - 1}
+                                onClick={() => reorderFeedGroups(idx, idx + 1)}
+                                aria-label={`Move ${group.name} down`}
+                                title="Move group down"
+                                className="p-1 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 disabled:opacity-25 shrink-0"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                <ArrowDown className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingGroupId(group.id);
+                              setRenameGroupText(group.name);
+                            }}
+                            aria-label={`Rename group ${group.name}`}
+                            title={`Rename ${group.name}`}
+                            className="p-1 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 focus:opacity-100 shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteFeedGroup(group.id)}
+                            aria-label={`Delete group ${group.name}`}
+                            title="Delete group (keeps its feeds)"
+                            className="p-1 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 focus:opacity-100 shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Inline member picker for this group */}
+                      {isEditingMembers && (
+                        <div
+                          className="ml-4 p-2 rounded-lg border space-y-1"
+                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            <span>Feeds in {group.name}</span>
+                            <button
+                              type="button"
+                              onClick={() => setEditingGroupMembersId(null)}
+                              className="hover:underline"
+                              style={{ color: 'var(--accent)' }}
+                            >
+                              Done
+                            </button>
+                          </div>
+                          <div className="space-y-0.5 max-h-[150px] overflow-y-auto">
+                            {allGroupableFeeds.map((f) => {
+                              const inGroup = group.feedIds.includes(f.id);
+                              return (
+                                <button
+                                  key={f.id}
+                                  type="button"
+                                  onClick={() => toggleFeedInGroup(group.id, f.id)}
+                                  aria-pressed={inGroup}
+                                  className="w-full flex items-center gap-2 px-1.5 py-1 rounded text-xs text-left hover:bg-[var(--bg-hover)]"
+                                  style={{ color: inGroup ? 'var(--accent)' : 'var(--text-primary)' }}
+                                >
+                                  {inGroup ? (
+                                    <CheckSquare className="w-3.5 h-3.5 shrink-0" />
+                                  ) : (
+                                    <Square className="w-3.5 h-3.5 shrink-0 opacity-60" />
+                                  )}
+                                  <span className="truncate flex-1">{f.name}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Expanded member feeds inside this group */}
+                      {!isGroupCollapsed && resolved.resolvedFeeds.length > 0 && (
+                        <div className="ml-4 pl-2 border-l space-y-0.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                          {resolved.resolvedFeeds.map((feed) => {
+                            const memberActive =
+                              section === 'feed' && !activeSubreddit && activeFeedId === feed.id;
+                            return (
+                              <div key={feed.id} className="flex items-center gap-0.5">
+                                <AppLink
+                                  data-prefetch-feed={feed.id}
+                                  to={feedPath(feed.id)}
+                                  onClick={() => {
+                                    selectFeed(feed.id);
+                                    onCloseMobile?.();
+                                  }}
+                                  className={`flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 min-h-[34px] rounded-[var(--radius-control)] text-[12.5px] font-medium transition-colors text-left ${
+                                    memberActive ? 'font-semibold' : 'hover:bg-[var(--bg-hover)]'
+                                  }`}
+                                  style={{
+                                    backgroundColor: memberActive ? 'var(--bg-elevated)' : 'transparent',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                >
+                                  <span className="flex items-center gap-2 truncate">
+                                    {feed.kind === 'multi' ? (
+                                      <Layers className="w-3 h-3 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                    ) : (
+                                      <FolderPlus className="w-3 h-3 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                    )}
+                                    <span className="truncate">{feed.name}</span>
+                                  </span>
+                                  <span className="font-mono-tabular text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                    {feed.subreddits.length}
+                                  </span>
+                                </AppLink>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleFeedInGroup(group.id, feed.id)}
+                                  aria-label={`Remove ${feed.name} from ${group.name}`}
+                                  title={`Move ${feed.name} out of ${group.name}`}
+                                  className="p-1 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 focus:opacity-100 shrink-0"
+                                  style={{ color: 'var(--text-muted)' }}
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Synced Multireddits (Collapsible, ungrouped) */}
+        {ungroupedMultiFeeds.length > 0 && (
           <div>
             <div className="px-2 mb-1 flex items-center justify-between gap-1">
               <button
@@ -666,7 +1195,7 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
                 <span>Multireddits</span>
               </button>
               <span className="font-mono-tabular text-xs pr-1" style={{ color: 'var(--text-muted)' }}>
-                {multiFeeds.length}
+                {ungroupedMultiFeeds.length}
               </span>
             </div>
             {!collapsed.multireddits && (
@@ -676,7 +1205,7 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
                     Connect Reddit to rename or delete synced multireddits.
                   </p>
                 )}
-                {multiFeeds.map((feed) => {
+                {ungroupedMultiFeeds.map((feed) => {
                   const isActive =
                     section === 'feed' && !activeSubreddit && activeFeedId === feed.id;
                   const isRenaming = renamingFeedId === feed.id;
@@ -844,7 +1373,7 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
               )}
               <span>Equalized Feeds</span>
               <span className="font-mono-tabular text-[11px] ml-auto pr-1">
-                {customFeeds.length}
+                {ungroupedCustomFeeds.length}
               </span>
             </button>
             <button
@@ -920,7 +1449,7 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
               )}
 
               <div className="space-y-0.5">
-                {customFeeds.map((feed) => {
+                {ungroupedCustomFeeds.map((feed) => {
                   const isActive = section === 'feed' && !activeSubreddit && activeFeedId === feed.id;
                   const isRenaming = renamingFeedId === feed.id;
                   return (

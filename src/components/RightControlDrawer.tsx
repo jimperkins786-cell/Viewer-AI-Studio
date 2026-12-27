@@ -36,6 +36,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useViewerStore } from '../store/viewerStore';
+import { resolveGroupOrComboName } from '../core/feedGroups';
 import {
   EXPERIENCE_PRESETS,
   type AutoFitDirection,
@@ -88,6 +89,7 @@ export function RightControlDrawer() {
     section,
     setSection,
     feeds,
+    feedGroups,
     activeFeedId,
     activeSubreddit,
     activeUserPage,
@@ -154,7 +156,10 @@ export function RightControlDrawer() {
 
   const activeMultiFeed =
     !activeSubreddit
-      ? feeds.find((f) => f.id === activeFeedId && (f.kind === 'multi' || f.kind === 'custom')) || null
+      ? feeds.find((f) => f.id === activeFeedId && (f.kind === 'multi' || f.kind === 'custom')) ||
+        (resolveGroupOrComboName(activeFeedId, feeds, feedGroups)
+          ? { id: activeFeedId, name: resolveGroupOrComboName(activeFeedId, feeds, feedGroups)!, subreddits: [] as string[], kind: 'custom' as const }
+          : null)
       : null;
 
   const currentSectionTitle = (() => {
@@ -172,7 +177,7 @@ export function RightControlDrawer() {
     if (activeFeedId === 'reddit-home') return 'Reddit Home';
     if (activeFeedId === 'global-popular') return 'r/popular';
     if (activeFeedId === 'global-all') return 'r/all';
-    return feeds.find((f) => f.id === activeFeedId)?.name || 'Feed';
+    return resolveGroupOrComboName(activeFeedId, feeds, feedGroups) || feeds.find((f) => f.id === activeFeedId)?.name || 'Feed';
   })();
 
   const getActiveSectionPosts = () => {

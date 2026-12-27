@@ -1,5 +1,6 @@
 import type { StoreApi } from 'zustand';
 import { pushStep, takeRedo, takeUndo, type UndoStacks, type UndoStep } from '../core/undoStack';
+import { resolveGroupOrComboName } from '../core/feedGroups';
 import type { FeedConfig, LayoutMode, RedditPost, SavedFolder } from '../core/types';
 import type { FeedPosition, ViewerStoreState } from './viewerStore';
 
@@ -535,7 +536,7 @@ function placeName(st: ViewerStoreState): string {
   if (st.activeFeedId === 'reddit-home') return 'Home';
   if (st.activeFeedId === 'global-popular') return 'r/popular';
   if (st.activeFeedId === 'global-all') return 'r/all';
-  return st.feeds.find((f) => f.id === st.activeFeedId)?.name || 'feed';
+  return resolveGroupOrComboName(st.activeFeedId, st.feeds, st.feedGroups) || st.feeds.find((f) => f.id === st.activeFeedId)?.name || 'feed';
 }
 
 function describeChange(

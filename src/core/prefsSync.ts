@@ -4,6 +4,7 @@ import {
   DEFAULT_SETTINGS,
   STARTER_FEEDS,
   type FeedConfig,
+  type FeedGroup,
   type FilterPreset,
   type SavedFolder,
   type SubredditSortPref,
@@ -73,6 +74,7 @@ const NAMESPACES = [
   'weight',
   'wset',
   'feed',
+  'group',
   'folder',
   'member',
   'preset',
@@ -127,6 +129,7 @@ const FINGERPRINTED: ReadonlySet<SyncNamespace> = new Set<SyncNamespace>([
   'weight',
   'wset',
   'feed',
+  'group',
   'folder',
   'preset',
   'sort',
@@ -284,6 +287,7 @@ export interface PrefsValues {
   settings: Record<string, unknown>;
   weightsBySub: Record<string, number>;
   weightSets?: WeightSet[];
+  feedGroups?: FeedGroup[];
   feeds: FeedConfig[];
   readPostIds: Iterable<string>;
   searchHistory: Array<SearchHistoryEntry | string>;
@@ -391,6 +395,21 @@ function collectNamespace(ns: SyncNamespace, p: Partial<PrefsValues>): Namespace
       const out: Entries = new Map();
       for (const f of asArray(p.feeds) as FeedConfig[]) {
         if (f?.kind === 'custom' && f.id) out.set(String(f.id), { v: feedValue(f) });
+      }
+      return done(out);
+    }
+    case 'group': {
+      const out: Entries = new Map();
+      for (const g of asArray(p.feedGroups) as FeedGroup[]) {
+        if (!g?.id) continue;
+        const { id: _id, ...rest } = g;
+        out.set(String(g.id), {
+          v: dropUndefined({
+            ...rest,
+            name: String(g.name || 'Feed Group').slice(0, 120),
+            feedIds: Array.from(new Set(asArray(g.feedIds).map(String).filter(Boolean))),
+          }),
+        });
       }
       return done(out);
     }
@@ -644,6 +663,7 @@ export function decodePrefs(payload: PersistedPrefsPayload | Record<string, unkn
     settings,
     weightsBySub: p.weightsBySub,
     weightSets: asArray(p.weightSets) as WeightSet[],
+    feedGroups: asArray(p.feedGroups) as FeedGroup[],
     feeds: asArray(p.customFeeds).map((f) => ({ ...(f as FeedConfig), kind: 'custom' as const })),
     readPostIds: asArray(p.readPostIds) as string[],
     searchHistory: asArray(p.searchHistory) as SearchHistoryEntry[],
@@ -754,13 +774,16 @@ function hasListFor(ns: SyncNamespace, p: Record<string, unknown>, settings: Rec
       return isRecord(p.userTags);
     case 'wset':
       return Array.isArray(p.weightSets);
+    case 'group':
+      return Array.isArray(p.feedGroups);
     default:
       return false;
   }
 }
 
-const ORDERED: Array<{ ns: 'feed' | 'folder' | 'preset' }> = [
+const ORDERED: Array<{ ns: 'feed' | 'group' | 'folder' | 'preset' }> = [
   { ns: 'feed' },
+  { ns: 'group' },
   { ns: 'folder' },
   { ns: 'preset' },
 ];
@@ -781,9 +804,12 @@ function decodeOrder(out: PrefsReplica, meta: MetaWire | null, values: Partial<P
   }
 }
 
-function orderedIdsOf(ns: 'feed' | 'folder' | 'preset', p: Partial<PrefsValues>): string[] {
+function orderedIdsOf(ns: 'feed' | 'group' | 'folder' | 'preset', p: Partial<PrefsValues>): string[] {
   if (ns === 'feed') {
     return (p.feeds || []).filter((f) => f?.kind === 'custom' && f.id).map((f) => f.id);
+  }
+  if (ns === 'group') {
+    return (p.feedGroups || []).filter((g) => g?.id).map((g) => g.id);
   }
   return ((ns === 'folder' ? p.savedFolders : p.filterPresets) || [])
     .filter((f) => f?.id)
@@ -793,7 +819,7 @@ function orderedIdsOf(ns: 'feed' | 'folder' | 'preset', p: Partial<PrefsValues>)
 const sameOrder = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /** Position when nobody moved anything: starter feeds, then by creation time. */
-function naturalOrder(r: PrefsReplica, ns: 'feed' | 'folder' | 'preset'): string[] {
+function naturalOrder(r: PrefsReplica, ns: 'feed' | 'group' | 'folder' | 'preset'): string[] {
   const rank = (key: string): number => {
     if (ns === 'feed') {
       const i = STARTER_INDEX.get(key);
@@ -812,7 +838,7 @@ function naturalOrder(r: PrefsReplica, ns: 'feed' | 'folder' | 'preset'): string
     .map((x) => x.key);
 }
 
-function resolvedOrder(r: PrefsReplica, ns: 'feed' | 'folder' | 'preset'): string[] {
+function resolvedOrder(r: PrefsReplica, ns: 'feed' | 'group' | 'folder' | 'preset'): string[] {
   const natural = naturalOrder(r, ns);
   const chosen = r.regs.order.get(ns)?.v;
   if (!Array.isArray(chosen)) return natural;
@@ -864,6 +890,9 @@ function buildFolders(r: PrefsReplica, ids: string[]): SavedFolder[] {
 
 const buildFeeds = (r: PrefsReplica, ids: string[]): FeedConfig[] =>
   ids.map((id) => ({ ...(r.regs.feed.get(id)!.v as FeedConfig), id, kind: 'custom' as const }));
+
+const buildGroups = (r: PrefsReplica, ids: string[]): FeedGroup[] =>
+  ids.map((id) => ({ ...(r.regs.group.get(id)!.v as FeedGroup), id }));
 
 const buildPresets = (r: PrefsReplica, ids: string[]): FilterPreset[] =>
   ids.map((id) => ({ ...(r.regs.preset.get(id)!.v as FilterPreset), id }));
@@ -923,7 +952,7 @@ export function encodePrefs(replica: PrefsReplica, caps: PrefsCaps, now = Date.n
     }
     return out;
   };
-  const ordered = (ns: 'feed' | 'folder' | 'preset', cap: number): string[] => {
+  const ordered = (ns: 'feed' | 'group' | 'folder' | 'preset', cap: number): string[] => {
     const ids = resolvedOrder(r, ns);
     const kept = ids.slice(0, cap);
     for (const id of kept) mark(ns, id, r.regs[ns].get(id)!);
@@ -974,6 +1003,9 @@ export function encodePrefs(replica: PrefsReplica, caps: PrefsCaps, now = Date.n
   for (const s of weightSets) mark('wset', s.id, r.regs.wset.get(s.id)!);
   if (weightSets.length > 0) payload.weightSets = weightSets;
 
+  const groupIds = ordered('group', 200);
+  if (groupIds.length > 0) payload.feedGroups = buildGroups(r, groupIds);
+
   for (const { key, reg } of liveNewestFirst(r, 'device').slice(0, 12)) stash('device', key, reg);
   for (const [key, reg] of r.regs.order) if (reg.v !== undefined) stash('order', key, reg);
 
@@ -1005,7 +1037,7 @@ export function encodePrefs(replica: PrefsReplica, caps: PrefsCaps, now = Date.n
  * purpose: Firestore indexes every map entry separately and refuses documents with over 40,000 of them.
  */
 export function packForCloud(payload: PersistedPrefsPayload): PersistedPrefsPayload {
-  const { creatorVisits, weightSets, syncMeta, ...rest } = payload;
+  const { creatorVisits, weightSets, feedGroups, syncMeta, ...rest } = payload;
   const wire = parseMeta(syncMeta) || { v: 1 as const, n: {} };
   if (creatorVisits && Object.keys(creatorVisits).length > 0) {
     wire.n.visit = { ...(wire.n.visit || {}), x: creatorVisits };
@@ -1017,6 +1049,14 @@ export function packForCloud(payload: PersistedPrefsPayload): PersistedPrefsPayl
       if (id) x[id] = val;
     }
     if (Object.keys(x).length > 0) wire.n.wset = { ...(wire.n.wset || {}), x };
+  }
+  if (feedGroups && feedGroups.length > 0) {
+    const x: Record<string, unknown> = {};
+    for (const g of feedGroups) {
+      const { id, ...val } = g;
+      if (id) x[id] = val;
+    }
+    if (Object.keys(x).length > 0) wire.n.group = { ...(wire.n.group || {}), x };
   }
   return { ...rest, settings: { ...rest.settings, [SYNC_META_SETTING_KEY]: canonicalJson(wire) } };
 }
@@ -1045,6 +1085,7 @@ export interface PrefsPatch {
   settings?: Record<string, unknown>;
   weightsBySub?: Record<string, number>;
   weightSets?: WeightSet[];
+  feedGroups?: FeedGroup[];
   customFeeds?: FeedConfig[];
   readPostIds?: string[];
   searchHistory?: SearchHistoryEntry[];
@@ -1074,6 +1115,7 @@ const SOURCE_FIELD: Record<Exclude<SyncNamespace, 'device' | 'order'>, keyof Pre
   weight: 'weightsBySub',
   wset: 'weightSets',
   feed: 'feeds',
+  group: 'feedGroups',
   folder: 'savedFolders',
   member: 'savedFolders',
   preset: 'filterPresets',
@@ -1313,6 +1355,7 @@ export class PrefsTracker {
     if (differs('weight')) patch.weightsBySub = rec('weight');
     if (differs('wset')) patch.weightSets = buildWeightSets(merged);
     if (differs('feed') || orderMoved) patch.customFeeds = buildFeeds(merged, resolvedOrder(merged, 'feed'));
+    if (differs('group') || orderMoved) patch.feedGroups = buildGroups(merged, resolvedOrder(merged, 'group'));
     if (differs('folder') || differs('member') || orderMoved) {
       patch.savedFolders = buildFolders(merged, resolvedOrder(merged, 'folder'));
     }

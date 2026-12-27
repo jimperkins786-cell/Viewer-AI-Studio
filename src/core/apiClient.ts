@@ -5,6 +5,7 @@ import type {
   AccountInfo,
   CommentNode,
   CommentSort,
+  FeedGroup,
   FilterPreset,
   InboxBox,
   InboxMessage,
@@ -120,6 +121,7 @@ export interface PersistedPrefsPayload {
   /** Lowercase username -> when their profile or feed was last opened. */
   creatorVisits?: Record<string, number>;
   weightSets?: WeightSet[];
+  feedGroups?: FeedGroup[];
   /** Change times and deletions, see prefsSync.ts. */
   syncMeta?: string;
   updatedAt: number;

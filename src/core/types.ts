@@ -276,6 +276,14 @@ export interface FeedConfig {
   description?: string;
 }
 
+export interface FeedGroup {
+  id: string;
+  name: string;
+  /** Feed IDs (both Reddit multireddits and custom feeds). Stored separately so account re-syncs never drop grouping. */
+  feedIds: string[];
+  updatedAt?: number;
+}
+
 export interface Multireddit {
   name: string;
   displayName: string;

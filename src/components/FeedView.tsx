@@ -43,6 +43,12 @@ import { preloadImageUrl } from './ProgressiveImage';
 import { getMediaAccelerator } from '../core/mediaAccelerator';
 import { AppLink } from './AppLink';
 import { feedPath, subPath } from '../core/appLinks';
+import {
+  isComboFeedId,
+  parseComboFeedId,
+  resolveGroupOrComboName,
+  resolveGroupOrComboSubs,
+} from '../core/feedGroups';
 
 type ReelViewMode = ReelContext['initialViewMode'];
 
@@ -143,6 +149,8 @@ export function FeedView() {
     dismissWindowAnchor,
     renameFeed,
     deleteCustomFeed,
+    feedGroups,
+    createFeedGroup,
   } = useViewerStore();
 
   const [pullDistance, setPullDistance] = useState(0);
@@ -153,13 +161,28 @@ export function FeedView() {
   const [renamingActiveFeed, setRenamingActiveFeed] = useState(false);
   const [renameActiveText, setRenameActiveText] = useState('');
   const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
+  const [savingComboName, setSavingComboName] = useState<string | null>(null);
   const pullStartYRef = useRef<number | null>(null);
 
   useEffect(() => {
     setMultiPanelOpen(false);
     setRenamingActiveFeed(false);
     setConfirmDeleteActive(false);
+    setSavingComboName(null);
   }, [activeFeedId]);
+
+  const activeGroupInfo = useMemo(() => {
+    if (activeSubreddit) return null;
+    const resolved = resolveGroupOrComboSubs(activeFeedId, feeds, feedGroups);
+    if (!resolved) return null;
+    const name = resolveGroupOrComboName(activeFeedId, feeds, feedGroups) || 'Combined Feed';
+    return {
+      isCombo: isComboFeedId(activeFeedId),
+      comboIds: isComboFeedId(activeFeedId) ? parseComboFeedId(activeFeedId) : [],
+      name,
+      ...resolved,
+    };
+  }, [activeSubreddit, activeFeedId, feeds, feedGroups]);
 
   const activeMultiFeed = useMemo(
     () =>
@@ -428,7 +451,9 @@ export function FeedView() {
         ? 'Popular Edition'
         : activeFeedId === 'global-all'
           ? 'All Reddit Edition'
-          : feeds.find((f) => f.id === activeFeedId)?.name || 'Viewer Edition';
+          : resolveGroupOrComboName(activeFeedId, feeds, feedGroups) ||
+            feeds.find((f) => f.id === activeFeedId)?.name ||
+            'Viewer Edition';
 
   const containerClass =
     settings.layoutMode === 'gallery'
@@ -506,6 +531,118 @@ export function FeedView() {
             {rankedPosts.length} stories
           </span>
         </header>
+      )}
+
+      {/* Group or Multi-Browse Header */}
+      {activeGroupInfo && (
+        <section
+          data-testid="feed-group-header-panel"
+          className="p-3.5 rounded-2xl border space-y-2.5"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex items-center gap-2">
+              <Layers className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+              <h2
+                className="font-display text-sm sm:text-base font-bold truncate"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {activeGroupInfo.name}
+              </h2>
+              <span
+                className="font-mono-tabular text-[11px] shrink-0"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {activeGroupInfo.resolvedFeeds.length}{' '}
+                {activeGroupInfo.resolvedFeeds.length === 1 ? 'feed' : 'feeds'} ·{' '}
+                {activeGroupInfo.subreddits.length}{' '}
+                {activeGroupInfo.subreddits.length === 1 ? 'sub' : 'subs'}
+              </span>
+            </div>
+            {activeGroupInfo.isCombo && (
+              savingComboName !== null ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const created = createFeedGroup(savingComboName, activeGroupInfo.comboIds);
+                    setSavingComboName(null);
+                    if (created) selectFeed(created.id);
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={savingComboName}
+                    onChange={(e) => setSavingComboName(e.target.value)}
+                    placeholder="Group name…"
+                    aria-label="Save combined feeds as group"
+                    autoFocus
+                    className="w-36 px-2 py-1 text-xs rounded-lg border bg-transparent"
+                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={!savingComboName.trim()}
+                    className="px-2.5 py-1 rounded-lg text-xs font-semibold disabled:opacity-40"
+                    style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSavingComboName(null)}
+                    aria-label="Cancel saving group"
+                    className="p-1 rounded hover:bg-[var(--bg-hover)]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setSavingComboName(activeGroupInfo.name)}
+                  data-testid="save-combo-as-group-btn"
+                  className="px-2.5 py-1 rounded-lg border text-xs font-medium hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                >
+                  Save as group
+                </button>
+              )
+            )}
+          </div>
+          {activeGroupInfo.resolvedFeeds.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeGroupInfo.resolvedFeeds.map((f) => (
+                <AppLink
+                  key={f.id}
+                  to={feedPath(f.id)}
+                  onClick={() => selectFeed(f.id)}
+                  className="px-2.5 py-1 rounded-lg border text-xs font-medium hover:underline"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  {f.name}
+                  <span className="ml-1.5 font-mono-tabular text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                    {f.subreddits.length}
+                  </span>
+                </AppLink>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              {activeGroupInfo.missingFeedIds.length > 0
+                ? 'Waiting for member feeds to load, or they were removed.'
+                : 'This group has no feeds yet. Add feeds from the sidebar.'}
+            </p>
+          )}
+        </section>
       )}
 
       {/* Multireddit & Custom Feed Subreddits Viewer + Live Editor */}

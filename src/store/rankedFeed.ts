@@ -87,7 +87,7 @@ export function rankFeed(st: ViewerStoreState): FeedRanking {
 
   return memoRanking(
     [
-      st.postsBySub, st.entities, st.nativeOrder, st.activeFeedId, st.activeSubreddit, st.feeds,
+      st.postsBySub, st.entities, st.nativeOrder, st.activeFeedId, st.activeSubreddit, st.feeds, st.feedGroups,
       st.account.subscribedSubs, st.followedUsers, st.settings.mutedSubreddits, st.sortMode,
       st.timeWindow, st.algorithm, st.weightsBySub, st.historicalMedians, seed, deckOffset,
       st.algorithm === 'zscore' ? st.readPostIds : null, supplement,
