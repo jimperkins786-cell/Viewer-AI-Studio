@@ -101,6 +101,8 @@ interface UniversalMediaPlayerProps {
   priority?: boolean;
   onAspect?: (aspect: number) => void;
   onSurfaceTap?: () => void;
+  /** Center double-click in FullscreenReel: hides HUD + enters browser fullscreen, or reveals HUD while staying fullscreen. */
+  onDoubleClickStage?: () => void;
   onHoldBoostChange?: (active: boolean) => void;
   onOpenFullscreen?: () => void;
   onLoopComplete?: () => void;
@@ -129,6 +131,7 @@ export function UniversalMediaPlayer({
   priority = false,
   onAspect,
   onSurfaceTap,
+  onDoubleClickStage,
   onHoldBoostChange,
   onOpenFullscreen,
   onLoopComplete,
@@ -1054,7 +1057,7 @@ export function UniversalMediaPlayer({
     if (isActiveWinner && activeQuality !== 'data-saver') scrubEngineRef.current?.warm();
   }, [controlsUp, externalControlsVisible, isActiveWinner, activeQuality, previewCandidateKey]);
 
-  const revealControlsBriefly = useCallback((durationMs = 3600) => {
+  const revealControlsBriefly = useCallback((durationMs = 1100) => {
     setControlsVisible(true);
     if (hideControlsTimer.current) window.clearTimeout(hideControlsTimer.current);
     hideControlsTimer.current = window.setTimeout(() => {
@@ -1085,7 +1088,7 @@ export function UniversalMediaPlayer({
       setPlaying(false);
     }
     if (!onSurfaceTap) {
-      revealControlsBriefly(lastPointerTypeRef.current === 'touch' ? 4000 : 2800);
+      revealControlsBriefly(lastPointerTypeRef.current === 'touch' ? 2600 : 1100);
     }
   };
 
@@ -1101,7 +1104,7 @@ export function UniversalMediaPlayer({
     setSeekFlash(delta < 0 ? '-5s' : '+5s');
     window.setTimeout(() => setSeekFlash(null), 550);
     if (!silent) {
-      revealControlsBriefly(lastPointerTypeRef.current === 'touch' ? 4000 : 2800);
+      revealControlsBriefly(lastPointerTypeRef.current === 'touch' ? 2600 : 1100);
     }
   };
 
@@ -1201,35 +1204,48 @@ export function UniversalMediaPlayer({
   };
 
   // Mobile tap reveals the video options overlay FIRST (never instant fullscreen!);
-  // Desktop click toggles play/pause; double-tap left/right seeks -5s / +5s silently (without showing overlays).
+  // Desktop click toggles play/pause; double-click left/right seeks -5s / +5s silently (no overlays);
+  // double-click center in Reels/Fullscreen toggles hidden overlays & browser fullscreen just like comics.
   const handleSurfaceClick = (e: React.MouseEvent<HTMLDivElement>) => {
     e.stopPropagation();
     if (holdBoostActiveRef.current) return;
 
     const rect = e.currentTarget.getBoundingClientRect();
     const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
-    const side: 'left' | 'right' | 'center' = relX < 0.32 ? 'left' : relX > 0.68 ? 'right' : 'center';
+    const side: 'left' | 'right' | 'center' = relX < 0.28 ? 'left' : relX > 0.72 ? 'right' : 'center';
     const now = Date.now();
 
     if (
-      settings.enableDoubleTapSeek &&
       now - lastTapRef.current.time < 280 &&
-      lastTapRef.current.side === side &&
-      side !== 'center'
+      lastTapRef.current.side === side
     ) {
-      if (singleClickTimerRef.current) {
-        window.clearTimeout(singleClickTimerRef.current);
-        singleClickTimerRef.current = null;
+      if (side !== 'center' && settings.enableDoubleTapSeek) {
+        if (singleClickTimerRef.current) {
+          window.clearTimeout(singleClickTimerRef.current);
+          singleClickTimerRef.current = null;
+        }
+        if (lastClickToggledPlayRef.current) {
+          togglePlay();
+          lastClickToggledPlayRef.current = false;
+        }
+        // Silent seek: show only the ±5s pill, never reveal controls or fullscreen HUD
+        skipBy(side === 'left' ? -5 : 5, undefined, true);
+        lastTapRef.current.time = 0;
+        return;
       }
-      // If a single click somehow toggled playback already, restore it cleanly
-      if (lastClickToggledPlayRef.current) {
-        togglePlay();
-        lastClickToggledPlayRef.current = false;
+      if (side === 'center' && onDoubleClickStage) {
+        if (singleClickTimerRef.current) {
+          window.clearTimeout(singleClickTimerRef.current);
+          singleClickTimerRef.current = null;
+        }
+        if (lastClickToggledPlayRef.current) {
+          togglePlay();
+          lastClickToggledPlayRef.current = false;
+        }
+        onDoubleClickStage();
+        lastTapRef.current.time = 0;
+        return;
       }
-      // Silent seek: show only the ±5s pill, never reveal controls or fullscreen HUD
-      skipBy(side === 'left' ? -5 : 5, undefined, true);
-      lastTapRef.current.time = 0;
-      return;
     }
 
     lastTapRef.current = { time: now, side };
@@ -1263,7 +1279,7 @@ export function UniversalMediaPlayer({
       });
 
       if (action === 'show_overlay') {
-        revealControlsBriefly(4200);
+        revealControlsBriefly(lastPointerTypeRef.current === 'touch' ? 2600 : 1100);
       } else if (action === 'hide_overlay') {
         hideControlsNow();
       } else {
@@ -1276,13 +1292,14 @@ export function UniversalMediaPlayer({
       window.clearTimeout(singleClickTimerRef.current);
       singleClickTimerRef.current = null;
     }
-    // Defer left/right edge single-clicks slightly when double-tap seek is on so double-clicking
-    // never flashes overlays or briefly pauses playback. Center clicks stay instant!
-    if (settings.enableDoubleTapSeek && side !== 'center') {
+    const shouldDeferForDoubleClick =
+      (side !== 'center' && settings.enableDoubleTapSeek) ||
+      (side === 'center' && Boolean(onDoubleClickStage));
+    if (shouldDeferForDoubleClick) {
       singleClickTimerRef.current = window.setTimeout(() => {
         singleClickTimerRef.current = null;
         runSingleClick();
-      }, 230);
+      }, 220);
     } else {
       runSingleClick();
     }
@@ -1319,7 +1336,7 @@ export function UniversalMediaPlayer({
     window.dispatchEvent(
       new CustomEvent(AUDIO_SYNC_EVENT, { detail: { muted: nextMuted, volume: nextVol } }),
     );
-    if (!onSurfaceTap) revealControlsBriefly(4000);
+    if (!onSurfaceTap) revealControlsBriefly(lastPointerTypeRef.current === 'touch' ? 2600 : 1100);
   };
 
   const cycleMediaQuality = (e: React.MouseEvent) => {
@@ -1327,7 +1344,7 @@ export function UniversalMediaPlayer({
     const idx = QUALITY_CYCLE.indexOf(activeQuality);
     const nextQ = QUALITY_CYCLE[(idx + 1) % QUALITY_CYCLE.length];
     updateSettings({ mediaQuality: nextQ });
-    revealControlsBriefly(4200);
+    revealControlsBriefly(lastPointerTypeRef.current === 'touch' ? 2600 : 1100);
   };
 
   const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1801,7 +1818,7 @@ export function UniversalMediaPlayer({
       ref={containerRef}
       onMouseMove={() => {
         if (externalControlsVisible === undefined && lastPointerTypeRef.current === 'mouse') {
-          revealControlsBriefly(2800);
+          revealControlsBriefly(1100);
         }
       }}
       onMouseLeave={() => {
@@ -1885,21 +1902,6 @@ export function UniversalMediaPlayer({
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className="w-9 h-9 rounded-full border-2 border-white/25 border-t-white animate-spin" />
         </div>
-      )}
-
-      {!hideOverlayControls && overlayShown && !buffering && (
-        <button
-          type="button"
-          onClick={togglePlay}
-          aria-label={playing ? 'Pause media' : 'Play media'}
-          className="absolute inset-0 m-auto w-13 h-13 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/25 flex items-center justify-center hover:bg-black/80 hover:scale-105 transition-all z-10"
-        >
-          {playing ? (
-            <Pause className="w-5 h-5" />
-          ) : (
-            <Play className="w-5 h-5 fill-current ml-0.5" />
-          )}
-        </button>
       )}
 
       {!hideOverlayControls && overlayShown && (

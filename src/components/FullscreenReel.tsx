@@ -14,6 +14,7 @@ import {
   GalleryHorizontalEnd,
   Grid,
   Maximize,
+  Minimize2,
   Mouse,
   MoveHorizontal,
   MoveVertical,
@@ -88,7 +89,7 @@ function resolveInitialViewMode(
   return 'slide';
 }
 
-const MOUSE_IDLE_HIDE_MS = 2200;
+const MOUSE_IDLE_HIDE_MS = 1100;
 
 const FIT_BUTTONS = [
   { mode: 'fit-height', label: 'Fill height', shortcut: 'V', Icon: MoveVertical },
@@ -122,7 +123,11 @@ export function FullscreenReel() {
   const [hudVisible, setHudVisible] = useState(isDockedBars);
   const [similarMenuOpen, setSimilarMenuOpen] = useState(false);
   const [cursorHidden, setCursorHidden] = useState(false);
+  const [isBrowserFullscreen, setIsBrowserFullscreen] = useState(
+    () => typeof document !== 'undefined' && Boolean(document.fullscreenElement),
+  );
   const bottomHudRef = useRef<HTMLDivElement>(null);
+  const galleryVideoRef = useRef<HTMLVideoElement>(null);
   const [bottomHudHeight, setBottomHudHeight] = useState(0);
   const lastPointerTypeRef = useRef('mouse');
   const [slideshowOn, setSlideshowOn] = useState(false);
@@ -203,7 +208,8 @@ export function FullscreenReel() {
     });
   }, []);
 
-  const revealOnMove = !isDockedBars && settings.reelMouseReveal !== 'click';
+  const mouseAutoHide = settings.reelMouseReveal !== 'click';
+  const revealOnMove = mouseAutoHide;
   const handleStageTap = useCallback(() => {
     // Clicking when the UI is hidden always brings it back (even in mouse-move reveal mode).
     if (!hudVisible) {
@@ -216,6 +222,25 @@ export function FullscreenReel() {
 
   const hudVisibleRef = useRef(hudVisible);
   hudVisibleRef.current = hudVisible;
+  const similarMenuOpenRef = useRef(similarMenuOpen);
+  similarMenuOpenRef.current = similarMenuOpen;
+  const scheduleIdleHideRef = useRef<() => void>(() => {});
+
+  const toggleBrowserFullscreen = useCallback(() => {
+    if (typeof document === 'undefined' || !document.fullscreenEnabled) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    } else {
+      void document.documentElement.requestFullscreen().catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncFs = () => setIsBrowserFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', syncFs);
+    return () => document.removeEventListener('fullscreenchange', syncFs);
+  }, []);
 
   const handleStageDoubleClick = useCallback(() => {
     // When UI/overlays are hidden (including in browser fullscreen), double-click reveals overlays
@@ -250,36 +275,39 @@ export function FullscreenReel() {
     };
 
     const hideWhenIdle = () => {
+      if (!mouseAutoHide) return;
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
-        if (buttonHeld) {
+        if (buttonHeld || similarMenuOpenRef.current) {
           hideWhenIdle();
           return;
         }
         hideNow();
       }, MOUSE_IDLE_HIDE_MS);
     };
+    scheduleIdleHideRef.current = hideWhenIdle;
 
     const onMove = (e: PointerEvent) => {
       lastPointerTypeRef.current = e.pointerType;
-      if (e.pointerType !== 'mouse' || !revealOnMove) return;
+      if (e.pointerType !== 'mouse') return;
       buttonHeld = e.buttons !== 0;
-      // Pushed to the right edge: put the controls away and ignore the mouse until it comes back,
-      // so nudges while scrolling or pressing its buttons don't bring them up again.
-      if (!buttonHeld) {
-        const nowParked = isMouseParked(parked, e.clientX, window.innerWidth);
-        if (nowParked && !parked) hideNow();
-        parked = nowParked;
-        if (parked) {
-          anchor = { x: e.screenX, y: e.screenY };
-          return;
-        }
+      // Pushed to the far right edge (offscreen): hide overlays immediately and stay parked
+      // so clicking through comics or nudging the mouse near the edge never pops them back up.
+      const nowParked = isMouseParked(parked, e.clientX, window.innerWidth);
+      if (nowParked && !parked && !buttonHeld) hideNow();
+      if (nowParked) {
+        parked = true;
+        anchor = { x: e.screenX, y: e.screenY };
+        return;
       }
+      parked = false;
+      if (!mouseAutoHide) return;
       // Browsers re-send the same position when layout shifts under a still cursor, and optical
       // sensors jitter by a pixel; neither is the user moving the mouse.
       if (!anchor) {
         anchor = { x: e.screenX, y: e.screenY };
+        if (hudVisibleRef.current) hideWhenIdle();
         return;
       }
       if (Math.hypot(e.screenX - anchor.x, e.screenY - anchor.y) < 3) return;
@@ -292,6 +320,9 @@ export function FullscreenReel() {
       lastPointerTypeRef.current = e.pointerType;
       if (e.pointerType === 'mouse') {
         buttonHeld = e.buttons !== 0;
+        if (!buttonHeld && !parked && hudVisibleRef.current && mouseAutoHide) {
+          hideWhenIdle();
+        }
         return;
       }
       // Switched to touch: the HUD is back under tap control
@@ -301,9 +332,13 @@ export function FullscreenReel() {
     };
 
     const onLeaveWindow = (e: PointerEvent) => {
-      if (e.pointerType !== 'mouse' || !revealOnMove || e.buttons !== 0) return;
-      if (e.clientX >= window.innerWidth - 1) parked = true;
-      hideNow();
+      if (e.pointerType !== 'mouse' || e.buttons !== 0) return;
+      if (e.clientX >= window.innerWidth - 6) {
+        parked = true;
+        hideNow();
+        return;
+      }
+      if (mouseAutoHide) hideNow();
     };
 
     window.addEventListener('pointermove', onMove, { capture: true, passive: true });
@@ -312,13 +347,22 @@ export function FullscreenReel() {
     window.addEventListener('pointerup', onButton, { capture: true, passive: true });
     return () => {
       if (timer !== null) window.clearTimeout(timer);
+      scheduleIdleHideRef.current = () => {};
       setCursorHidden(false);
       window.removeEventListener('pointermove', onMove, true);
       document.documentElement.removeEventListener('pointerleave', onLeaveWindow);
       window.removeEventListener('pointerdown', onButton, true);
       window.removeEventListener('pointerup', onButton, true);
     };
-  }, [reelOpen, revealOnMove]);
+  }, [reelOpen, mouseAutoHide]);
+
+  // Whenever overlays become visible on desktop mouse (opening reel, clicking, or double-clicking),
+  // start the idle timer immediately so leaving the mouse still always hides them.
+  useEffect(() => {
+    if (!reelOpen || !mouseAutoHide || !hudVisible || similarMenuOpen) return;
+    if (lastPointerTypeRef.current !== 'mouse') return;
+    scheduleIdleHideRef.current();
+  }, [reelOpen, mouseAutoHide, hudVisible, similarMenuOpen]);
 
   useLayoutEffect(() => {
     const bar = bottomHudRef.current;
@@ -611,8 +655,18 @@ export function FullscreenReel() {
         case 'C':
           if (gallery.length > 1) setViewMode((m) => (m === 'comic' ? 'slide' : 'comic'));
           break;
+        case '1':
+          if (gallery.length > 1) setViewMode('slide');
+          break;
         case '2':
           if (gallery.length > 1) setViewMode((m) => (m === 'spread' ? 'slide' : 'spread'));
+          break;
+        case ' ':
+          if (galleryVideoRef.current) {
+            e.preventDefault();
+            if (galleryVideoRef.current.paused) void galleryVideoRef.current.play().catch(() => {});
+            else galleryVideoRef.current.pause();
+          }
           break;
         case 'p':
         case 'P':
@@ -626,9 +680,10 @@ export function FullscreenReel() {
         case 'W':
           fitToggleRef.current('fit-width');
           break;
+        case 'f':
         case 'F':
-          if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-          else document.documentElement.requestFullscreen?.().catch(() => {});
+          e.preventDefault();
+          toggleBrowserFullscreen();
           break;
       }
     };
@@ -648,6 +703,7 @@ export function FullscreenReel() {
     votePost,
     toggleSavePost,
     toggleHud,
+    toggleBrowserFullscreen,
   ]);
 
   if (!reelContext || !post) return null;
@@ -676,12 +732,14 @@ export function FullscreenReel() {
     Boolean(activeImage);
 
   const isComicStage = post.isComic || viewMode === 'comic';
-  const isMotionStage = isVideoPost || (Boolean(activeGalleryMp4) && viewMode === 'slide');
+  const isMotionStage = isVideoPost;
   const isVisualStage =
     isVideoPost ||
     Boolean(activeGalleryMp4) ||
     Boolean(activeImage) ||
     (gallery.length > 1 && (viewMode === 'comic' || viewMode === 'spread' || viewMode === 'grid'));
+  // Gallery slides (images, GIFs, and mixed image+GIF galleries) share one consistent fit mode
+  // so flipping from an image to a GIF slide never abruptly changes fit/zoom behavior.
   const activeFitMode = isMotionStage ? videoFitMode : isComicStage ? comicFitMode : imageFitMode;
   const setActiveFitMode = isMotionStage
     ? handleVideoFitChange
@@ -700,6 +758,31 @@ export function FullscreenReel() {
     const ext = isVideoPost || activeGalleryMp4 ? 'mp4' : 'jpg';
     const safeName = `${post.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'viewer_media'}.${ext}`;
     void downloadFile(downloadableUrl, safeName);
+  };
+
+  const handleComicStripTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    // When mouse is parked at the far right edge, clicking steps smoothly through the comic strip
+    // (scrolling down a page, or advancing to the next post at the bottom) without popping overlays up.
+    if (
+      typeof window !== 'undefined' &&
+      isMouseParked(true, e.clientX, window.innerWidth) &&
+      e.currentTarget
+    ) {
+      const el = e.currentTarget;
+      const canScrollDown = el.scrollHeight > el.clientHeight + 8;
+      if (canScrollDown && el.scrollTop + el.clientHeight < el.scrollHeight - 16) {
+        el.scrollBy({ top: Math.round(el.clientHeight * 0.85), behavior: 'smooth' });
+        return;
+      }
+      const canScrollRight = el.scrollWidth > el.clientWidth + 8;
+      if (canScrollRight && el.scrollLeft + el.clientWidth < el.scrollWidth - 16) {
+        el.scrollBy({ left: Math.round(el.clientWidth * 0.85), behavior: 'smooth' });
+        return;
+      }
+      goNextPost();
+      return;
+    }
+    handleStageTap();
   };
 
   const handleTapWithEdges = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -869,15 +952,12 @@ export function FullscreenReel() {
 
               <button
                 type="button"
-                onClick={() => {
-                  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-                  else document.documentElement.requestFullscreen?.().catch(() => {});
-                }}
-                title="Browser fullscreen (Shift+F)"
-                aria-label="Toggle browser fullscreen"
+                onClick={toggleBrowserFullscreen}
+                title={isBrowserFullscreen ? 'Exit browser fullscreen (F)' : 'Browser fullscreen (F)'}
+                aria-label={isBrowserFullscreen ? 'Exit browser fullscreen' : 'Enter browser fullscreen'}
                 className="hidden sm:flex p-1.5 rounded-lg hover:bg-white/10"
               >
-                <Maximize className="w-4 h-4" />
+                {isBrowserFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
               </button>
 
               <button
@@ -967,6 +1047,7 @@ export function FullscreenReel() {
             onZoomChange={handleZoomChange}
             onSwipePastEdge={handleSwipePastEdge}
             onSurfaceTap={handleStageTap}
+            onDoubleClickStage={handleStageDoubleClick}
             onHoldBoostChange={(active) => {
               if (active) setHudVisible(false);
             }}
@@ -1059,9 +1140,10 @@ export function FullscreenReel() {
             centerHorizontalOnLoad={false}
             oneHandedWheelZoom={settings.reelWheelZoom}
             onDoubleClickStage={handleStageDoubleClick}
+            hasEdgeTapZones
             className="no-scrollbar"
             doubleTapScale={2.2}
-            onTap={handleStageTap}
+            onTap={handleComicStripTap}
             onZoomChange={handleZoomChange}
           >
             {activeFitMode === 'fit-height' ? (
@@ -1138,6 +1220,7 @@ export function FullscreenReel() {
             oneHandedWheelZoom={settings.reelWheelZoom}
             onHorizontalWheelStep={(dir) => (dir === 'next' ? goNextSlideOrPost() : goPrevSlideOrPost())}
             onDoubleClickStage={handleStageDoubleClick}
+            hasEdgeTapZones={gallery.length > 1}
             className="no-scrollbar"
             doubleTapScale={2.2}
             onTap={handleTapWithEdges}
@@ -1184,14 +1267,14 @@ export function FullscreenReel() {
           </PinchZoomContainer>
         ) : activeGalleryMp4 ? (
           <PinchZoomContainer
-            resetKey={`${pinchResetKey}:${videoFit}`}
+            resetKey={`${pinchResetKey}:${activeFitMode}`}
             zoomResetNonce={zoomResetNonce}
             zoomStepSignal={zoomStepSignal}
             carryRef={carriedZoomRef}
-            minScale={videoFit === 'fit-width' || videoFit === 'fit-height' ? 0.5 : 1}
+            minScale={isScrollableFitMode(activeFitMode) ? 0.5 : 1}
             onSwipePastEdge={handleSwipePastEdge}
-            scrollable={videoFit === 'fit-width' || videoFit === 'fit-height'}
-            scrollAxis={videoFit === 'fit-height' ? 'x' : 'y'}
+            scrollable={isScrollableFitMode(activeFitMode)}
+            scrollAxis={scrollAxisForFitMode(activeFitMode)}
             oneHandedWheelZoom={settings.reelWheelZoom}
             onHorizontalWheelStep={
               gallery.length > 1
@@ -1199,6 +1282,7 @@ export function FullscreenReel() {
                 : undefined
             }
             onDoubleClickStage={handleStageDoubleClick}
+            hasEdgeTapZones={gallery.length > 1}
             className="no-scrollbar"
             doubleTapScale={2.2}
             onTap={handleTapWithEdges}
@@ -1206,14 +1290,17 @@ export function FullscreenReel() {
           >
             <div
               className={
-                videoFit === 'fit-width'
+                activeFitMode === 'fit-width'
                   ? 'w-full m-auto flex items-center justify-center'
-                  : videoFit === 'fit-height'
+                  : activeFitMode === 'fit-height'
                     ? 'm-auto flex items-center shrink-0'
-                    : 'w-full h-full flex items-center justify-center'
+                    : activeFitMode === 'actual'
+                      ? 'm-auto flex items-center justify-center'
+                      : 'w-full h-full flex items-center justify-center'
               }
             >
               <video
+                ref={galleryVideoRef}
                 key={`${post.id}-${slideIdx}`}
                 src={activeGalleryMp4}
                 poster={activePreviewImage}
@@ -1221,13 +1308,15 @@ export function FullscreenReel() {
                 autoPlay
                 loop
                 muted
-                data-fit={videoFit}
+                data-fit={activeFitMode}
                 className={
-                  videoFit === 'fit-width'
+                  activeFitMode === 'fit-width'
                     ? 'w-full h-auto block select-none'
-                    : videoFit === 'fit-height'
+                    : activeFitMode === 'fit-height'
                       ? 'h-[calc(var(--stage-h,100dvh)*var(--strip-zoom,1))] w-auto max-w-none block select-none'
-                      : 'max-w-full max-h-full w-full h-full object-contain select-none'
+                      : activeFitMode === 'actual'
+                        ? 'max-w-none block select-none'
+                        : 'max-w-full max-h-full w-full h-full object-contain select-none'
                 }
               />
             </div>
@@ -1249,6 +1338,7 @@ export function FullscreenReel() {
                 : undefined
             }
             onDoubleClickStage={handleStageDoubleClick}
+            hasEdgeTapZones={gallery.length > 1}
             className="no-scrollbar"
             doubleTapScale={settings.doubleClickZoomScale || 2.5}
             onTap={handleTapWithEdges}
@@ -1635,6 +1725,19 @@ export function FullscreenReel() {
                     }`}
                   >
                     <Mouse className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleBrowserFullscreen}
+                    aria-label={isBrowserFullscreen ? 'Exit browser fullscreen' : 'Enter browser fullscreen'}
+                    aria-pressed={isBrowserFullscreen}
+                    title={isBrowserFullscreen ? 'Exit browser fullscreen (F)' : 'Browser fullscreen (F)'}
+                    data-testid="reel-browser-fullscreen"
+                    className={`p-1.5 min-h-[30px] min-w-[30px] flex items-center justify-center rounded ${
+                      isBrowserFullscreen ? 'bg-[var(--accent)] text-white' : 'hover:bg-white/15'
+                    }`}
+                  >
+                    {isBrowserFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize className="w-3.5 h-3.5" />}
                   </button>
                   {isSingleImageStage && (
                     <>

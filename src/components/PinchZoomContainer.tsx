@@ -51,6 +51,8 @@ interface PinchZoomContainerProps {
   onHorizontalWheelStep?: (dir: 'prev' | 'next') => void;
   /** Optional double-click override (e.g. hide/show UI while keeping fullscreen). */
   onDoubleClickStage?: () => void;
+  /** When true, clicks in the left/right 22% edge zones fire onTap immediately (bypassing double-click delay so rapid page-flipping never triggers double-click HUD toggle). */
+  hasEdgeTapZones?: boolean;
   className?: string;
   onTap?: (e: React.MouseEvent<HTMLDivElement>) => void;
   onZoomChange?: (status: PinchZoomStatus) => void;
@@ -76,6 +78,7 @@ export function PinchZoomContainer({
   oneHandedWheelZoom = false,
   onHorizontalWheelStep,
   onDoubleClickStage,
+  hasEdgeTapZones = false,
   className = '',
   onTap,
   onZoomChange,
@@ -732,7 +735,7 @@ export function PinchZoomContainer({
       if (!drag) return;
       const dx = e.clientX - drag.clientX;
       const dy = e.clientY - drag.clientY;
-      if (Math.hypot(dx, dy) > 4) drag.moved = true;
+      if (Math.hypot(dx, dy) > 6) drag.moved = true;
       if (drag.mode === 'scroll') {
         const el = containerRef.current;
         if (el) {
@@ -850,6 +853,25 @@ export function PinchZoomContainer({
     const now = Date.now();
     const doubleClickStage = onDoubleClickStageRef.current;
     const tapHandler = onTapRef.current;
+
+    // Edge tap zones (e.g. left/right 22% of a multi-page comic, including when cursor is parked at the far right edge):
+    // fire immediately with zero double-click wait so rapid clicking flips pages smoothly without popping overlays up.
+    if (hasEdgeTapZones && tapHandler) {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (rect && rect.width > 0) {
+        const relX = (e.clientX - rect.left) / rect.width;
+        if (relX < 0.22 || relX > 0.78) {
+          lastTapTimeRef.current = 0;
+          if (singleTapTimerRef.current) {
+            window.clearTimeout(singleTapTimerRef.current);
+            singleTapTimerRef.current = null;
+          }
+          tapHandler(e);
+          return;
+        }
+      }
+    }
+
     if ((doubleClickStage || doubleTapScale > 1) && now - lastTapTimeRef.current < 260) {
       lastTapTimeRef.current = 0;
       if (singleTapTimerRef.current) {
