@@ -6,8 +6,12 @@ import {
   sanitizeSearchTerms,
 } from './contentSafety';
 import { containsLoosely, nearestWord, squash } from './fuzzy';
+import { dedupeNearDuplicates, DEFAULT_NEAR_DUPE_COSINE } from './nearDuplicate';
 import { spellings, stem } from './smartSearch';
-import type { RedditPost } from './types';
+import { computeTagRarityWeight, recordRuntimeTagCounts } from './tagRarity';
+import { canonicalizeTag, toRedgifsTag, toRule34Tag } from './tagSynonyms';
+import { parseArtworkTitle } from './titleParser';
+import type { RedditPost, TagCategory } from './types';
 import { factsOfVideo, hasSound, videoLength } from './videoFacts';
 
 export type SuggestPresetId = 'balanced' | 'same-act' | 'same-creator' | 'same-mood' | 'surprise';
@@ -68,6 +72,14 @@ export interface SavedSuggestMix {
 export interface ContentProfile {
   tags: string[];
   tagWeights: Record<string, number>;
+  /** Category for known tags (artist, character, series, general, meta). */
+  tagCategories?: Record<string, TagCategory>;
+  /** Extracted or tagged artists, characters, and series. */
+  artists?: string[];
+  characters?: string[];
+  series?: string[];
+  /** True when the seed post(s) are confirmed drawn, animated, or 3D/CG. */
+  confirmedDrawnOr3D?: boolean;
   /** Those of the tags that were read from the picture, surest first. */
   pictureTags?: string[];
   niches: string[];
@@ -103,6 +115,8 @@ export interface SearchPlan {
   redgifsTags: string[][];
   redgifsNiches: string[];
   redgifsCreator?: string;
+  /** Ordered distinctive-first Rule34 tag queries (strictest combination first, then fallback). */
+  rule34Queries: string[][];
   redditQueries: string[];
   /** The user's own tags in every spelling: omniman OR "omni man". */
   redditSpellings: string[];
@@ -299,20 +313,14 @@ export function hasTag(tag: string, tags: Set<string>, text: string, fuzzy: bool
   return nearestWord(text, tag) !== null;
 }
 
-export function tagRarityWeight(tag: string): number {
-  const clean = normalizeTag(tag);
-  if (!clean || clean.length < 2) return 0;
-  if (FILLER_TAGS.has(clean)) return 0.2;
-  // Multi-word or specific tags carry stronger signal than single generic terms
-  if (clean.includes(' ')) return 1.35;
-  if (clean.length >= 7) return 1.2;
-  return 1.0;
+export function tagRarityWeight(tag: string, category?: TagCategory): number {
+  return computeTagRarityWeight(tag, category);
 }
 
-function splitSubredditName(sub: string): string[] {
+function splitSubredditName(sub: string, confirmedDrawn = false): string[] {
   if (!sub) return [];
   const clean = sub.replace(/^r\//i, '');
-  if (clean.toLowerCase() === 'redgifs') return [];
+  if (clean.toLowerCase() === 'redgifs' || clean.toLowerCase() === 'rule34') return [];
   // Split camelCase, underscores, hyphens
   const spaced = clean
     .replace(/([a-z])([A-Z])/g, '$1 $2')
@@ -322,24 +330,24 @@ function splitSubredditName(sub: string): string[] {
   const parts = spaced
     .split(/\s+/)
     .map((w) => normalizeTag(w))
-    .filter((w) => w.length >= 3 && !TITLE_STOPWORDS.has(w) && !isUnsafeText(w));
+    .filter((w) => w.length >= 3 && !TITLE_STOPWORDS.has(w) && !isUnsafeText(w, { confirmedDrawnOr3D: confirmedDrawn }));
   const out = new Set<string>();
-  if (whole && !FILLER_TAGS.has(whole) && !isUnsafeText(whole)) out.add(whole);
+  if (whole && !FILLER_TAGS.has(whole) && !isUnsafeText(whole, { confirmedDrawnOr3D: confirmedDrawn })) out.add(whole);
   for (const p of parts) out.add(p);
   return [...out];
 }
 
-function extractTitleTags(title: string, flair?: string): string[] {
+function extractTitleTags(title: string, flair?: string, confirmedDrawn = false): string[] {
   const out = new Set<string>();
   if (flair) {
     const nf = normalizeTag(flair);
-    if (nf && nf.length >= 2 && nf.length <= 28 && !TITLE_STOPWORDS.has(nf) && !isUnsafeText(nf)) {
+    if (nf && nf.length >= 2 && nf.length <= 28 && !TITLE_STOPWORDS.has(nf) && !isUnsafeText(nf, { confirmedDrawnOr3D: confirmedDrawn })) {
       out.add(nf);
     }
   }
   const words = normalizeTag(title).split(/\s+/);
   for (const w of words) {
-    if (w.length >= 3 && w.length <= 24 && !/^\d+$/.test(w) && !TITLE_STOPWORDS.has(w) && !isUnsafeText(w)) {
+    if (w.length >= 3 && w.length <= 24 && !/^\d+$/.test(w) && !TITLE_STOPWORDS.has(w) && !isUnsafeText(w, { confirmedDrawnOr3D: confirmedDrawn })) {
       out.add(w);
     }
   }
@@ -435,19 +443,75 @@ function inferMoods(tags: string[], text: string): string[] {
 }
 
 export function extractContentProfile(post: RedditPost): ContentProfile {
+  const confirmedDrawn = isConfirmedDrawnOr3D(post);
   const { tags: rgTags, niches, uploader } = getPostTagsAndNiches(post);
   const tagWeights: Record<string, number> = {};
+  const tagCategories: Record<string, TagCategory> = {};
+  const artists = new Set<string>();
+  const characters = new Set<string>();
+  const series = new Set<string>();
 
-  // 1. Primary signal: RedGIFs explicit tags (weighted by rarity)
+  // 0. Categorised tags from booru/Rule34 sources (artist > character > series > specific general)
+  if (post.typedTags && post.typedTags.length > 0) {
+    recordRuntimeTagCounts(post.typedTags);
+    for (const entry of post.typedTags) {
+      const nt = normalizeTag(entry.name);
+      if (!nt || isUnsafeText(nt, { confirmedDrawnOr3D: confirmedDrawn })) continue;
+      tagCategories[nt] = entry.category;
+      if (entry.category === 'artist') artists.add(nt);
+      else if (entry.category === 'character') characters.add(nt);
+      else if (entry.category === 'series') series.add(nt);
+      const w = tagRarityWeight(nt, entry.category);
+      if (w > 0) tagWeights[nt] = Math.max(tagWeights[nt] || 0, w * 1.45);
+    }
+  }
+
+  // 1. Primary signal: RedGIFs explicit tags (weighted by real rarity)
   for (const t of rgTags) {
-    const w = tagRarityWeight(t);
+    const cat = tagCategories[t];
+    const w = tagRarityWeight(t, cat);
     if (w > 0) tagWeights[t] = Math.max(tagWeights[t] || 0, w * 1.4);
   }
   // Tags read from the picture say what is in it better than the title, but not as well as the uploader
-  const pictureTags = sanitizeSearchTerms((post.pictureTags || []).map(normalizeTag));
+  const pictureTags = sanitizeSearchTerms((post.pictureTags || []).map(normalizeTag), {
+    confirmedDrawnOr3D: confirmedDrawn,
+  });
   for (const t of pictureTags) {
-    tagWeights[t] = Math.max(tagWeights[t] || 0, 1.5);
+    const w = Math.max(1.35, tagRarityWeight(t) * 1.15);
+    tagWeights[t] = Math.max(tagWeights[t] || 0, Math.min(1.85, w));
   }
+  // 1b. Structured title parsing: "Title (Series) [Artist]", "[SFM]", verified WD characters/series
+  const parsedTitle = parseArtworkTitle(post.title);
+  const verifiedSet = new Set(parsedTitle.verified);
+  for (const a of parsedTitle.artists) {
+    const nt = normalizeTag(a);
+    if (!nt || isUnsafeText(nt, { confirmedDrawnOr3D: confirmedDrawn })) continue;
+    artists.add(nt);
+    tagCategories[nt] = 'artist';
+    tagWeights[nt] = Math.max(tagWeights[nt] || 0, tagRarityWeight(nt, 'artist') * 1.15);
+  }
+  for (const c of parsedTitle.characters) {
+    const nt = normalizeTag(c);
+    if (!nt || isUnsafeText(nt, { confirmedDrawnOr3D: confirmedDrawn })) continue;
+    characters.add(nt);
+    tagCategories[nt] = 'character';
+    const boost = verifiedSet.has(c) ? 1.3 : 0.95;
+    tagWeights[nt] = Math.max(tagWeights[nt] || 0, tagRarityWeight(nt, 'character') * boost);
+  }
+  for (const s of parsedTitle.series) {
+    const nt = normalizeTag(s);
+    if (!nt || isUnsafeText(nt, { confirmedDrawnOr3D: confirmedDrawn })) continue;
+    series.add(nt);
+    tagCategories[nt] = 'series';
+    const boost = verifiedSet.has(s) ? 1.25 : 0.9;
+    tagWeights[nt] = Math.max(tagWeights[nt] || 0, tagRarityWeight(nt, 'series') * boost);
+  }
+  for (const fh of parsedTitle.formatHints) {
+    const nt = normalizeTag(fh);
+    if (!nt || isUnsafeText(nt, { confirmedDrawnOr3D: confirmedDrawn })) continue;
+    tagWeights[nt] = Math.max(tagWeights[nt] || 0, tagRarityWeight(nt) * 1.1);
+  }
+
   // 2. Niches are scored separately via sharedNiches; only mirror into tagWeights when explicit tags are absent
   if (rgTags.length === 0) {
     for (const n of niches) {
@@ -456,7 +520,7 @@ export function extractContentProfile(post: RedditPost): ContentProfile {
     }
   }
   // 3. Subreddit & flair inference (crucial for non-RedGIFs Reddit posts, useful supplement for RedGIFs)
-  const subTags = splitSubredditName(post.subreddit);
+  const subTags = splitSubredditName(post.subreddit, confirmedDrawn);
   const fallbackScale = rgTags.length >= 3 ? 0.55 : 1.05;
   for (const t of subTags) {
     const w = tagRarityWeight(t);
@@ -464,7 +528,7 @@ export function extractContentProfile(post: RedditPost): ContentProfile {
   }
   // 4. Title & flair fallback (kept secondary because adult titles rarely describe the clip)
   const titleScale = rgTags.length >= 2 ? 0.35 : 0.75;
-  for (const t of extractTitleTags(post.title, post.flairText)) {
+  for (const t of extractTitleTags(post.title, post.flairText, confirmedDrawn)) {
     const w = tagRarityWeight(t);
     if (w > 0) tagWeights[t] = Math.max(tagWeights[t] || 0, w * titleScale);
   }
@@ -472,22 +536,28 @@ export function extractContentProfile(post: RedditPost): ContentProfile {
   const sortedTags = Object.entries(tagWeights)
     .sort((a, b) => b[1] - a[1])
     .map(([t]) => t)
-    .slice(0, 14);
+    .slice(0, 16);
 
   const creators = new Set<string>();
   const cleanAuthor = (post.author || '').toLowerCase();
-  if (cleanAuthor && cleanAuthor !== '[deleted]' && cleanAuthor !== 'automoderator') {
+  if (cleanAuthor && cleanAuthor !== '[deleted]' && cleanAuthor !== 'automoderator' && cleanAuthor !== 'rule34') {
     creators.add(cleanAuthor);
   }
-  if (uploader) creators.add(uploader.toLowerCase());
+  if (uploader && uploader.toLowerCase() !== 'rule34') creators.add(uploader.toLowerCase());
+  for (const a of artists) creators.add(a);
 
-  const subreddits = post.origin === 'redgifs' ? [] : [post.subreddit.toLowerCase()];
+  const subreddits = post.origin ? [] : [post.subreddit.toLowerCase()];
   const fullText = `${post.subreddit} ${post.flairText || ''} ${post.title}`;
   const isVideo = post.mediaKind === 'video' || post.mediaKind === 'gif' || post.mediaKind === 'embed';
 
   return {
     tags: sortedTags,
     tagWeights,
+    tagCategories,
+    artists: [...artists],
+    characters: [...characters],
+    series: [...series],
+    confirmedDrawnOr3D: confirmedDrawn,
     ...(pictureTags.length > 0 ? { pictureTags } : {}),
     niches,
     creators: [...creators],
@@ -500,7 +570,7 @@ export function extractContentProfile(post: RedditPost): ContentProfile {
     lengthBucket: getPostLengthBucket(post),
     hasSound: hasSound(post),
     popularity: getPostPopularity(post),
-    over18: Boolean(post.over18 || post.origin === 'redgifs'),
+    over18: Boolean(post.over18 || post.origin),
   };
 }
 
@@ -585,10 +655,22 @@ export function buildMultiSeedProfile(posts: RedditPost[]): ContentProfile {
   const soundCount = profiles.filter((p) => p.hasSound).length;
 
   const pictureTags = [...new Set(profiles.flatMap((p) => p.pictureTags || []))];
+  const artists = [...new Set(profiles.flatMap((p) => p.artists || []))];
+  const characters = [...new Set(profiles.flatMap((p) => p.characters || []))];
+  const series = [...new Set(profiles.flatMap((p) => p.series || []))];
+  const tagCategories: Record<string, TagCategory> = {};
+  for (const p of profiles) {
+    if (p.tagCategories) Object.assign(tagCategories, p.tagCategories);
+  }
 
   return {
     tags,
     tagWeights,
+    tagCategories,
+    artists,
+    characters,
+    series,
+    confirmedDrawnOr3D: profiles.some((p) => p.confirmedDrawnOr3D),
     ...(pictureTags.length > 0 ? { pictureTags } : {}),
     niches,
     creators,
@@ -644,7 +726,7 @@ export function dedupeCrossPlatform(posts: RedditPost[], excludeIds: Set<string>
     const mergedTags = Array.from(new Set([...(existing.redgifsTags || []), ...(post.redgifsTags || [])]));
     const mergedNiches = Array.from(new Set([...(existing.redgifsNiches || []), ...(post.redgifsNiches || [])]));
     const mergedViews = existing.redgifsViews ?? post.redgifsViews;
-    const base = existing.origin === 'redgifs' && post.origin !== 'redgifs' ? post : existing;
+    const base = existing.origin && !post.origin ? post : existing;
     byKey.set(key, {
       ...base,
       ...(mergedTags.length > 0 ? { redgifsTags: mergedTags } : {}),
@@ -797,15 +879,44 @@ export function scoreCandidate(
   const explore = Math.max(0, Math.min(1, options.explore));
   let contentScore = 0;
 
-  // 1. Tag overlap weighted by tag rarity (primary content matching signal)
+  // 1. Tag overlap weighted by real tag rarity + cross-platform synonym matching
   const sharedTags: string[] = [];
+  const seedByCanonical = new Map<string, string>();
+  for (const st of Object.keys(seed.tagWeights)) {
+    if (!seed.tagWeights[st]) continue;
+    const can = canonicalizeTag(st);
+    if (can && !seedByCanonical.has(can)) seedByCanonical.set(can, st);
+  }
+
   for (const tag of candProfile.tags) {
-    const sw = seed.tagWeights[tag];
-    if (sw) {
+    const directW = seed.tagWeights[tag];
+    if (directW) {
       sharedTags.push(tag);
-      const rarity = tagRarityWeight(tag);
-      contentScore += sw * rarity * (1.8 - explore * 0.55);
+      const rarity = tagRarityWeight(tag, seed.tagCategories?.[tag] || candProfile.tagCategories?.[tag]);
+      contentScore += directW * rarity * (1.8 - explore * 0.55);
+      continue;
     }
+    const can = canonicalizeTag(tag);
+    const synSeedTag = can ? seedByCanonical.get(can) : undefined;
+    if (synSeedTag && !sharedTags.includes(synSeedTag)) {
+      sharedTags.push(synSeedTag);
+      const rarity = tagRarityWeight(synSeedTag, seed.tagCategories?.[synSeedTag]);
+      contentScore += seed.tagWeights[synSeedTag] * rarity * (1.8 - explore * 0.55) * 0.95;
+    }
+  }
+
+  // Strong entity bonuses for artist, character, and series matches
+  const sharedArtists = (candProfile.artists || []).filter((a) => (seed.artists || []).includes(a));
+  const sharedChars = (candProfile.characters || []).filter((c) => (seed.characters || []).includes(c));
+  const sharedSeries = (candProfile.series || []).filter((s) => (seed.series || []).includes(s));
+  if (sharedArtists.length > 0 && options.creator !== 'different') {
+    contentScore += sharedArtists.length * (options.creator === 'same' ? 4.5 : Math.max(1.2, 3.0 - explore * 1.4));
+  }
+  if (sharedChars.length > 0) {
+    contentScore += sharedChars.length * (3.2 - explore * 0.8);
+  }
+  if (sharedSeries.length > 0) {
+    contentScore += sharedSeries.length * (2.2 - explore * 0.5);
   }
 
   // Tags the user would like to see pull harder than any single tag of the seed
@@ -935,7 +1046,13 @@ export function scoreCandidate(
     reasonParts.push('Hidden gem');
   }
   if (reasonParts.length === 0) {
-    reasonParts.push(cand.origin === 'redgifs' ? 'Related RedGIFs clip' : `Similar in r/${cand.subreddit}`);
+    reasonParts.push(
+      cand.origin === 'rule34'
+        ? 'Related Rule34 post'
+        : cand.origin === 'redgifs'
+          ? 'Related RedGIFs clip'
+          : `Similar in r/${cand.subreddit}`,
+    );
   }
 
   return {
@@ -960,6 +1077,9 @@ export function rankCandidates(
   excludeIds: Set<string> = new Set(),
   /** Post -> how much its picture looks like the seed's, see lookStrengths. */
   looks?: ReadonlyMap<string, number>,
+  /** Optional picture embeddings for near-duplicate removal (threshold default 0.93). */
+  embeddings?: ReadonlyMap<string, Float32Array>,
+  nearDupeThreshold = DEFAULT_NEAR_DUPE_COSINE,
 ): ScoredCandidate[] {
   const deduped = dedupeCrossPlatform(pool, excludeIds);
   const scored: ScoredCandidate[] = [];
@@ -973,8 +1093,11 @@ export function rankCandidates(
   }
   scored.sort((a, b) => b.score - a.score);
 
-  // Diversity spacing: avoid 3+ posts in a row from the exact same creator (unless Same Creator preset/option)
-  // or 4+ in a row from the same subreddit (unless Place = Same)
+  // Remove near-duplicates (same parent family or very high visual similarity), preserving comic pages
+  const uniqueScored = dedupeNearDuplicates(scored, embeddings, nearDupeThreshold);
+
+  // Balance similarity with variety: keep the top 3 closest results right at the top,
+  // then enforce caps on repeats per creator/artist and subreddit.
   const capCreator = options.creator === 'same' ? 99 : 2;
   const capSub = options.place === 'same' ? 99 : 3;
   const result: ScoredCandidate[] = [];
@@ -982,18 +1105,20 @@ export function rankCandidates(
   const creatorRun = new Map<string, number>();
   const subRun = new Map<string, number>();
 
-  for (const item of scored) {
+  for (const item of uniqueScored) {
     const cKey = (item.post.author || '').toLowerCase();
     const sKey = (item.post.subreddit || '').toLowerCase();
     const cCount = creatorRun.get(cKey) || 0;
     const sCount = subRun.get(sKey) || 0;
-    if ((cKey && cCount >= capCreator) || (sKey && sKey !== 'redgifs' && sCount >= capSub)) {
+    const isExternalPlace = sKey === 'redgifs' || sKey === 'rule34';
+    const protectedTop = result.length < 3 && cCount < 2;
+    if (!protectedTop && ((cKey && cKey !== 'rule34' && cCount >= capCreator) || (sKey && !isExternalPlace && sCount >= capSub))) {
       deferred.push(item);
       continue;
     }
     result.push(item);
-    if (cKey) creatorRun.set(cKey, cCount + 1);
-    if (sKey && sKey !== 'redgifs') subRun.set(sKey, sCount + 1);
+    if (cKey && cKey !== 'rule34') creatorRun.set(cKey, cCount + 1);
+    if (sKey && !isExternalPlace) subRun.set(sKey, sCount + 1);
   }
   return [...result, ...deferred];
 }
@@ -1036,15 +1161,18 @@ export function buildSearchPlan(
   options: SuggestOptions,
   relatedSubs: string[] = [],
 ): SearchPlan {
+  const safeOpts = { confirmedDrawnOr3D: Boolean(seed.confirmedDrawnOr3D) };
   const mustTags = sanitizeSearchTerms(
     Object.entries(options.tagRules)
       .filter(([, rule]) => rule === 'must')
       .map(([t]) => normalizeTag(t)),
+    safeOpts,
   );
   const likedTags = sanitizeSearchTerms(
     Object.entries(options.tagRules)
       .filter(([, rule]) => rule === 'like')
       .map(([t]) => normalizeTag(t)),
+    safeOpts,
   );
   const avoidSet = new Set(
     Object.entries(options.tagRules)
@@ -1052,42 +1180,56 @@ export function buildSearchPlan(
       .map(([t]) => normalizeTag(t)),
   );
 
-  // Prioritize rare non-filler seed tags that are not avoided
+  // Prioritize rare non-filler seed tags (artists, characters, series, specific themes) that are not avoided
   const rankedSeedTags = sanitizeSearchTerms(
     seed.tags
-      .filter((t) => !avoidSet.has(t) && tagRarityWeight(t) >= 0.9)
+      .filter((t) => !avoidSet.has(t) && tagRarityWeight(t, seed.tagCategories?.[t]) >= 0.75)
       .sort((a, b) => (seed.tagWeights[b] || 0) - (seed.tagWeights[a] || 0)),
+    safeOpts,
   );
 
   // Next to each tag that would be nice comes one of the seed, so the first questions ask for both together
   const mixed = likedTags.flatMap((t, i) => [t, rankedSeedTags[i]]).filter(Boolean);
   const primaryTags = Array.from(new Set([...mustTags, ...mixed, ...rankedSeedTags])).slice(0, 6);
 
-  // Build 2-tag & 1-tag RedGIFs tag queries (two tags on RedGIFs intersect tightly!)
+  // Translate to RedGIFs vocabulary while deduplicating
+  const rgTag = (t: string) => toRedgifsTag(t);
+  const pushRgPair = (list: string[][], pair: string[]) => {
+    const clean = Array.from(new Set(pair.map(rgTag).filter(Boolean)));
+    if (clean.length === 0) return;
+    const key = clean.join('|');
+    if (!list.some((p) => p.join('|') === key)) list.push(clean);
+  };
+
+  // Build distinctive-first RedGIFs tag queries (strict pair first, then looser fallback)
   const redgifsTags: string[][] = [];
   if (primaryTags.length >= 2) {
-    redgifsTags.push([primaryTags[0], primaryTags[1]]);
+    pushRgPair(redgifsTags, [primaryTags[0], primaryTags[1]]);
     if (primaryTags.length >= 3) {
-      redgifsTags.push([primaryTags[0], primaryTags[2]]);
+      pushRgPair(redgifsTags, [primaryTags[0], primaryTags[2]]);
     }
     if (options.explore >= 0.45 && primaryTags.length >= 4) {
-      redgifsTags.push([primaryTags[1], primaryTags[3]]);
+      pushRgPair(redgifsTags, [primaryTags[1], primaryTags[3]]);
     }
+    pushRgPair(redgifsTags, [primaryTags[0]]);
   } else if (primaryTags.length === 1) {
-    redgifsTags.push([primaryTags[0]]);
+    pushRgPair(redgifsTags, [primaryTags[0]]);
   }
 
   // Words of the title are rarely tags, so next to one of them a tag read from the picture finds nothing
   const seen = (seed.pictureTags || []).filter((t) => !avoidSet.has(t));
   if (seen.length > 0 && mustTags.length === 0 && likedTags.length === 0) {
-    redgifsTags.unshift(...(seen.length > 1 ? [seen.slice(0, 2)] : []), [seen[0]]);
+    const seenQueries: string[][] = [];
+    if (seen.length > 1) pushRgPair(seenQueries, seen.slice(0, 2));
+    pushRgPair(seenQueries, [seen[0]]);
+    redgifsTags.unshift(...seenQueries);
   }
 
   // Add style/cast/mood tag modifier if chosen
   if (options.cast === 'solo' || options.cast === 'couple' || options.cast === 'group') {
     const castWord = options.cast === 'group' ? 'threesome' : options.cast;
     if (primaryTags[0] && primaryTags[0] !== castWord) {
-      redgifsTags.unshift([primaryTags[0], castWord]);
+      redgifsTags.unshift([rgTag(primaryTags[0]), castWord]);
     } else {
       redgifsTags.unshift([castWord]);
     }
@@ -1095,13 +1237,64 @@ export function buildSearchPlan(
   if (options.style === 'amateur' || options.style === 'professional') {
     const styleWord = options.style === 'professional' ? 'pornstar' : 'amateur';
     if (primaryTags[0] && primaryTags[0] !== styleWord) {
-      redgifsTags.push([primaryTags[0], styleWord]);
+      redgifsTags.push([rgTag(primaryTags[0]), styleWord]);
     }
   }
 
-  const redgifsNiches = sanitizeSearchTerms(seed.niches.filter((n) => !avoidSet.has(n))).slice(0, 2);
+  // Build distinctive-first Rule34 tag queries: strictest combination first, then progressively looser fallbacks
+  const rule34Queries: string[][] = [];
+  const pushR34 = (rawList: string[]) => {
+    const clean = Array.from(
+      new Set(
+        rawList
+          .filter((t) => t && !avoidSet.has(t))
+          .map(toRule34Tag)
+          .filter((t) => t && !isUnsafeText(t, { confirmedDrawnOr3D: true })),
+      ),
+    );
+    if (clean.length === 0) return;
+    const key = clean.join(' ');
+    if (!rule34Queries.some((q) => q.join(' ') === key)) rule34Queries.push(clean);
+  };
 
-  // Reddit search queries built from content tags (not clickbait title words)
+  const r34Artists = (seed.artists || []).filter((a) => !avoidSet.has(a));
+  const r34Chars = (seed.characters || []).filter((c) => !avoidSet.has(c));
+  const r34Series = (seed.series || []).filter((s) => !avoidSet.has(s));
+  const specificThemes = primaryTags.filter(
+    (t) => !r34Artists.includes(t) && !r34Chars.includes(t) && !r34Series.includes(t),
+  );
+
+  if (mustTags.length > 0) {
+    if (r34Chars[0]) pushR34([...mustTags.slice(0, 2), r34Chars[0]]);
+    if (specificThemes[0]) pushR34([...mustTags.slice(0, 2), specificThemes[0]]);
+    pushR34(mustTags.slice(0, 3));
+  }
+  if (r34Artists[0] && options.creator !== 'different') {
+    if (r34Chars[0]) pushR34([r34Artists[0], r34Chars[0]]);
+    if (specificThemes[0]) pushR34([r34Artists[0], specificThemes[0]]);
+    pushR34([r34Artists[0]]);
+  }
+  if (r34Chars[0]) {
+    if (specificThemes[0]) pushR34([r34Chars[0], specificThemes[0]]);
+    pushR34([r34Chars[0]]);
+  }
+  if (r34Series[0] && specificThemes[0]) {
+    pushR34([r34Series[0], specificThemes[0]]);
+  }
+  if (specificThemes.length >= 2) {
+    pushR34([specificThemes[0], specificThemes[1]]);
+    if (specificThemes.length >= 3) pushR34([specificThemes[0], specificThemes[2]]);
+  }
+  if (specificThemes.length >= 1) {
+    pushR34([specificThemes[0]]);
+  }
+  if (r34Series[0]) {
+    pushR34([r34Series[0]]);
+  }
+
+  const redgifsNiches = sanitizeSearchTerms(seed.niches.filter((n) => !avoidSet.has(n)), safeOpts).slice(0, 2);
+
+  // Reddit search queries built from content tags (distinctive pair first, then looser single tag)
   const redditQueries: string[] = [];
   if (primaryTags.length >= 2) {
     redditQueries.push(`${primaryTags[0]} ${primaryTags[1]}`);
@@ -1124,7 +1317,7 @@ export function buildSearchPlan(
       [
         ...(options.place === 'different' ? [] : seed.subreddits),
         ...relatedSubs.filter((s) => options.place !== 'same' || seed.subreddits.includes(s)),
-      ].filter((s) => s && s !== 'redgifs' && !isUnsafeText(s)),
+      ].filter((s) => s && s !== 'redgifs' && s !== 'rule34' && !isUnsafeText(s, safeOpts)),
     ),
   ).slice(0, 6);
 
@@ -1141,9 +1334,10 @@ export function buildSearchPlan(
           : 'best';
 
   return {
-    redgifsTags: redgifsTags.slice(0, 3),
+    redgifsTags: redgifsTags.slice(0, 4),
     redgifsNiches,
     redgifsCreator,
+    rule34Queries: rule34Queries.slice(0, 5),
     redditQueries: redditQueries.slice(0, 3),
     redditSpellings,
     redditSubs,
