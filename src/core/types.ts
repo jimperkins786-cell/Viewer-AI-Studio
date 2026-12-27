@@ -196,6 +196,22 @@ export interface EmbedMedia {
   startSeconds?: number;
 }
 
+export type PostOrigin = 'redgifs' | 'rule34';
+
+export type TagCategory = 'artist' | 'character' | 'series' | 'general' | 'meta';
+
+export interface TypedTag {
+  name: string;
+  category: TagCategory;
+  count?: number;
+}
+
+export function postOriginLabel(post: Pick<RedditPost, 'origin' | 'subreddit'>): string {
+  if (post.origin === 'rule34') return 'Rule34';
+  if (post.origin === 'redgifs') return 'RedGIFs';
+  return `r/${post.subreddit}`;
+}
+
 export interface RedditPost {
   id: string;
   fullName: string; // Always t3_<id>
@@ -230,10 +246,16 @@ export interface RedditPost {
   embed?: EmbedMedia;
   isComic: boolean;
   /** Set when it does not come from Reddit, so it has no votes, comments or subreddit. */
-  origin?: 'redgifs';
+  origin?: PostOrigin;
   redgifsTags?: string[];
   redgifsNiches?: string[];
   redgifsViews?: number;
+  /** Categorised tags from booru-style tagged sources (artist, character, series, general). */
+  typedTags?: TypedTag[];
+  /** Original raw tags before cleanup, used for safety checks and exact matching. */
+  rawSourceTags?: string[];
+  /** Parent post ID on sources that link variations/edits to a parent post. */
+  sourceParentId?: string;
   /** What a model on this computer saw in the picture, see pictureTagger.ts. Only on the post that More like this starts from. */
   pictureTags?: string[];
   crosspostParent?: string;

@@ -1,3 +1,10 @@
+import {
+  isBlockedBySafetyGuard,
+  isConfirmedDrawnOr3D,
+  isExtremePostAllowed,
+  isUnsafeText,
+  sanitizeSearchTerms,
+} from './contentSafety';
 import { containsLoosely, nearestWord, squash } from './fuzzy';
 import { spellings, stem } from './smartSearch';
 import type { RedditPost } from './types';
@@ -214,36 +221,9 @@ export function emptyFeedback(): SuggestFeedback {
 }
 
 // ============================================================================
-// Non-negotiable safety blocklist (always active, no toggle)
-// Blocks anything suggesting minors/underage, leaked, or non-consensual content.
+// Non-negotiable safety blocklist (split in contentSafety.ts, re-exported here)
 // ============================================================================
-const SAFETY_BLOCK_PATTERNS: RegExp[] = [
-  /\b(?:underage|preteen|minor|minors|child|children|kiddie|jailbait|loli|lolita|shota|cp|csam|pedophile|pedo|teen\s*(?:1[0-7]|[0-9])|1[0-7]\s*y(?:ear|r)?s?\s*old|middle\s*school|elementary|high\s*school(?:er)?)\b/i,
-  /\b(?:non[\s-]?consensual|noncon|rape|raped|raping|forced\s*sex|unconscious|drugged|asleep\s*fuck|roofied|blackmail|extort(?:ed|ion)|revenge\s*porn|creep\s*shot|creepshot|upskirt\s*spy|hidden\s*cam|spy\s*cam|voyeur\s*spy)\b/i,
-  /\b(?:leaked|leaks|icloud\s*leak|fappening|hacked\s*nudes|stolen\s*nudes|private\s*leak|ex[\s-]?gf\s*leak|onlyfans\s*leak|of\s*leak|patreon\s*leak)\b/i,
-];
-
-export function isUnsafeText(text: string): boolean {
-  if (!text) return false;
-  const normalized = text.replace(/[_-]+/g, ' ');
-  return SAFETY_BLOCK_PATTERNS.some((re) => re.test(normalized));
-}
-
-export function isBlockedBySafetyGuard(post: Pick<RedditPost, 'title' | 'subreddit' | 'flairText' | 'url' | 'redgifsTags' | 'redgifsNiches'>): boolean {
-  const parts = [
-    post.title || '',
-    post.subreddit || '',
-    post.flairText || '',
-    post.url || '',
-    ...(post.redgifsTags || []),
-    ...(post.redgifsNiches || []),
-  ];
-  return parts.some((p) => isUnsafeText(p));
-}
-
-export function sanitizeSearchTerms(terms: string[]): string[] {
-  return terms.filter((t) => t && !isUnsafeText(t));
-}
+export { isBlockedBySafetyGuard, isConfirmedDrawnOr3D, isUnsafeText, sanitizeSearchTerms };
 
 // ============================================================================
 // Tag normalization, filler down-weighting, and adult-aware inference
@@ -367,24 +347,29 @@ function extractTitleTags(title: string, flair?: string): string[] {
 }
 
 export function getPostTagsAndNiches(post: RedditPost): { tags: string[]; niches: string[]; views?: number; uploader?: string } {
+  const confirmedDrawn = isConfirmedDrawnOr3D(post);
   const facts = post.video?.redgifsId ? factsOfVideo(post.video.redgifsId) : undefined;
-  const rawTags = [...(post.redgifsTags || []), ...(facts?.tags || [])];
+  const rawTags = [
+    ...(post.redgifsTags || []),
+    ...(facts?.tags || []),
+    ...(post.typedTags?.map((t) => t.name) || []),
+  ];
   const rawNiches = [...(post.redgifsNiches || []), ...(facts?.niches || [])];
   const tagSet = new Set<string>();
   for (const t of rawTags) {
     const nt = normalizeTag(t);
-    if (nt && !isUnsafeText(nt)) tagSet.add(nt);
+    if (nt && !isUnsafeText(nt, { confirmedDrawnOr3D: confirmedDrawn })) tagSet.add(nt);
   }
   const nicheSet = new Set<string>();
   for (const n of rawNiches) {
     const nn = normalizeTag(n);
-    if (nn && !isUnsafeText(nn)) nicheSet.add(nn);
+    if (nn && !isUnsafeText(nn, { confirmedDrawnOr3D: confirmedDrawn })) nicheSet.add(nn);
   }
   return {
     tags: [...tagSet],
     niches: [...nicheSet],
     views: post.redgifsViews ?? facts?.views,
-    uploader: facts?.user || (post.origin === 'redgifs' ? post.author : undefined),
+    uploader: facts?.user || (post.origin ? post.author : undefined),
   };
 }
 
@@ -679,9 +664,28 @@ function matchesHardConstraints(
   seed: ContentProfile,
   options: SuggestOptions,
   feedback: SuggestFeedback,
+  taste?: TasteTieBreaker,
 ): boolean {
   if (isBlockedBySafetyGuard(cand)) return false;
   if (feedback.dislikedIds.includes(cand.fullName)) return false;
+
+  // Never suggest extreme-tagged drawn/3D posts by accident unless seed, rules, or likes ask for them
+  const requestedTags = Object.entries(options.tagRules)
+    .filter(([, rule]) => rule === 'must' || rule === 'like')
+    .map(([t]) => t);
+  const likedTags = [
+    ...Object.keys(feedback.boostTags),
+    ...Object.keys(taste?.tags || {}),
+  ];
+  if (
+    !isExtremePostAllowed(cand, {
+      seedTags: seed.tags,
+      requestedTags,
+      likedTags,
+    })
+  ) {
+    return false;
+  }
 
   const candTagSet = new Set([
     ...candProfile.tags,
@@ -786,7 +790,7 @@ export function scoreCandidate(
   taste?: TasteTieBreaker,
 ): ScoredCandidate | null {
   const candProfile = extractContentProfile(cand);
-  if (!matchesHardConstraints(cand, candProfile, seed, options, feedback)) {
+  if (!matchesHardConstraints(cand, candProfile, seed, options, feedback, taste)) {
     return null;
   }
 

@@ -1,6 +1,6 @@
 import { askTwice, giveUpAfter } from '../src/core/askTwice';
 import { readRedgifsPage, redgifsSearchUrl, redgifsUserUrl, type RedgifsPage, type RedgifsSearchParams } from '../src/core/redgifsPosts';
-import { isUnsafeText } from '../src/core/similarityEngine';
+import { isBlockedBySafetyGuard, isConfirmedDrawnOr3D, isUnsafeText } from '../src/core/contentSafety';
 import { fetchFlairsOfSub, type FlairOption } from '../src/core/flairs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -1555,9 +1555,18 @@ const redgifsSearchCache = new BoundedTtlCache<RedgifsPage>(180);
 /** Searches RedGIFs by tags, niche, or query with non-negotiable safety filtering. */
 export async function fetchRedgifsSearch(params: RedgifsSearchParams): Promise<RedgifsPage> {
   const empty = readRedgifsPage(null);
-  const safeTags = (params.tags || []).filter((t) => t && !isUnsafeText(t));
-  const safeNiche = params.niche && !isUnsafeText(params.niche) ? params.niche : undefined;
-  const safeText = params.searchText && !isUnsafeText(params.searchText) ? params.searchText : undefined;
+  const confirmedDrawn = isConfirmedDrawnOr3D({
+    origin: 'redgifs',
+    redgifsTags: params.tags,
+    redgifsNiches: params.niche ? [params.niche] : [],
+  });
+  const safeTags = (params.tags || []).filter((t) => t && !isUnsafeText(t, { confirmedDrawnOr3D: confirmedDrawn }));
+  const safeNiche =
+    params.niche && !isUnsafeText(params.niche, { confirmedDrawnOr3D: confirmedDrawn }) ? params.niche : undefined;
+  const safeText =
+    params.searchText && !isUnsafeText(params.searchText, { confirmedDrawnOr3D: confirmedDrawn })
+      ? params.searchText
+      : undefined;
   if (safeTags.length === 0 && !safeNiche && !safeText) return empty;
 
   const url = redgifsSearchUrl({
@@ -1582,8 +1591,13 @@ export async function fetchRedgifsSearch(params: RedgifsSearchParams): Promise<R
         const filtered: RedgifsPage = {
           ...page,
           items: page.items.filter((item) => {
-            const parts = [item.description || '', ...(item.tags || []), ...(item.niches || [])];
-            return !parts.some((p) => isUnsafeText(p));
+            const pseudo = {
+              origin: 'redgifs' as const,
+              title: item.description || '',
+              redgifsTags: item.tags || [],
+              redgifsNiches: item.niches || [],
+            };
+            return !isBlockedBySafetyGuard(pseudo);
           }),
         };
         redgifsSearchCache.set(url, filtered, 4 * 60_000);
