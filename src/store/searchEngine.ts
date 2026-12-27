@@ -17,9 +17,11 @@ import {
   planSearch,
   spellingsFound,
   type ParsedSearch,
+  type SearchMediaHint,
   type SearchPool,
   type SearchQuery,
 } from '../core/smartSearch';
+import { normalizeMediaTypes } from '../core/postFilter';
 import type { FoundComment, RedditPost, TimeWindow } from '../core/types';
 import type { SearchViewState, ViewerStoreState } from './viewerStore';
 
@@ -41,6 +43,7 @@ interface SearchRun {
   asks: Ask[];
   pool: SearchPool;
   wentFurther: boolean;
+  appliedMediaHints: Set<SearchMediaHint>;
   busy: Promise<void> | null;
 }
 
@@ -162,10 +165,26 @@ export function createSearchEngine({ store, reconcile, scrollTop }: SearchDeps) 
     return (['day', 'week', 'month', 'year'] as const).find((t) => WINDOW_SECONDS[t] >= age) || 'all';
   };
 
+  const activeMediaHintOf = (sv: SearchViewState): SearchMediaHint | undefined => {
+    const st = get();
+    const combined = Array.from(
+      new Set([
+        ...normalizeMediaTypes(sv.mediaTypes, sv.mediaFilter),
+        ...normalizeMediaTypes(st.mediaTypes, st.mediaFilter),
+      ]),
+    );
+    if (combined.length === 0 || combined.includes('text')) return undefined;
+    if (combined.every((t) => t === 'videos' || t === 'gifs')) return 'video';
+    if (combined.every((t) => t === 'photos')) return 'photo';
+    if (combined.every((t) => t === 'galleries' || t === 'comics')) return 'gallery';
+    return 'media';
+  };
+
   const createRun = (sv: SearchViewState, match: Matching): SearchRun => {
     const parsed = parseSearch(sv.query);
     const groups = groupsOf(sv);
-    const plan = planSearch(parsed, { ...match, sort: sv.sort, t: windowFor(parsed, sv.timeWindow) });
+    const mediaHint = activeMediaHintOf(sv);
+    const plan = planSearch(parsed, { ...match, sort: sv.sort, t: windowFor(parsed, sv.timeWindow), mediaHint });
     // A feed of hundreds of subs is asked in parts, each with fewer questions
     const perGroup = groups.length > 6 ? plan.slice(0, 2) : groups.length > 2 ? plan.slice(0, 3) : plan;
     return {
@@ -176,6 +195,7 @@ export function createSearchEngine({ store, reconcile, scrollTop }: SearchDeps) 
       asks: groups.flatMap((subs) => perGroup.map((query) => ({ query, subs, after: null, fetched: 0, done: false, failed: false }))),
       pool: new Map(),
       wentFurther: groups.length > 2,
+      appliedMediaHints: new Set(mediaHint ? [mediaHint] : []),
       busy: null,
     };
   };
@@ -271,11 +291,60 @@ export function createSearchEngine({ store, reconcile, scrollTop }: SearchDeps) 
     if (r.wentFurther) return;
     r.wentFurther = true;
     if (sv.timeWindow !== 'all') return;
-    const strict = r.asks.filter((a) => a.query.sort === 'relevance').slice(0, 2);
+    const strict = r.asks.filter((a) => a.query.sort === 'relevance').slice(0, 3);
     for (const t of ['month', 'year'] as const) {
       for (const a of strict) {
         r.asks.push({ ...a, query: { ...a.query, t, trust: a.query.trust * 0.7 }, after: null, fetched: 0, done: false, failed: false });
       }
+    }
+    // Also try top/all for the best relevance query if not already asked
+    if (strict[0] && !r.asks.some((a) => a.query.q === strict[0].query.q && a.query.sort === 'top')) {
+      r.asks.push({
+        ...strict[0],
+        query: { ...strict[0].query, sort: 'top', t: 'all', trust: strict[0].query.trust * 0.75 },
+        after: null,
+        fetched: 0,
+        done: false,
+        failed: false,
+      });
+    }
+  };
+
+  /**
+   * When the user toggles a media filter (e.g. Videos, Photos, All media) on an already-loaded search,
+   * add targeted `self:no` (and video-site) Reddit queries into the live run so media results stream in
+   * instead of only filtering text/RP posts already in the pool.
+   */
+  const ensureMediaQueries = async (hint?: SearchMediaHint): Promise<void> => {
+    const sv = get().searchView;
+    const targetHint = hint ?? activeMediaHintOf(sv);
+    if (!targetHint || !run || !sv.query.trim()) return;
+    const r = run;
+    if (r.appliedMediaHints.has(targetHint)) return;
+    r.appliedMediaHints.add(targetHint);
+    const groups = groupsOf(sv);
+    if (groups.length > 6) return;
+    const plan = planSearch(r.parsed, {
+      ...r.match,
+      sort: sv.sort,
+      t: windowFor(r.parsed, sv.timeWindow),
+      mediaHint: targetHint,
+    }).filter((q) => q.q.includes('self:no'));
+    const existingKeys = new Set(r.asks.map((a) => `${a.subs.join('+')}|${a.query.sort}|${a.query.t}|${a.query.q}`));
+    let added = 0;
+    for (const subs of groups) {
+      for (const query of plan.slice(0, 3)) {
+        const k = `${subs.join('+')}|${query.sort}|${query.t}|${query.q}`;
+        if (!existingKeys.has(k)) {
+          existingKeys.add(k);
+          r.asks.push({ query, subs, after: null, fetched: 0, done: false, failed: false });
+          added += 1;
+        }
+      }
+    }
+    if (added > 0 && isCurrent(r)) {
+      store.setState((s) => ({ searchView: { ...s.searchView, loadingMore: true } }));
+      await deepen(r);
     }
   };
 
@@ -352,7 +421,7 @@ export function createSearchEngine({ store, reconcile, scrollTop }: SearchDeps) 
     if (answered > 0) void deepen(r);
   };
 
-  const more = async (): Promise<void> => {
+  const more = async (forceFetch = false): Promise<void> => {
     const st = get();
     const sv = st.searchView;
     if (!sv.query.trim() || sv.loading) return;
@@ -364,8 +433,9 @@ export function createSearchEngine({ store, reconcile, scrollTop }: SearchDeps) 
     }
     const r = run;
     store.setState({ searchView: { ...sv, visible: Math.min(sv.visible, sv.posts.length) + SEARCH_PAGE } });
-    if (sv.posts.length - sv.visible > READY_AHEAD || (r.wentFurther && r.asks.every((a) => a.done))) return;
-    const waiting = sv.posts.length <= sv.visible;
+    if (r.wentFurther && r.asks.every((a) => a.done)) return;
+    if (!forceFetch && sv.posts.length - sv.visible > READY_AHEAD) return;
+    const waiting = forceFetch || sv.posts.length <= sv.visible;
     if (waiting) store.setState((s) => ({ searchView: { ...s.searchView, loadingMore: true } }));
     const work = deepen(r);
     if (waiting) await work;
@@ -567,5 +637,5 @@ export function createSearchEngine({ store, reconcile, scrollTop }: SearchDeps) 
     await runComments(r);
   };
 
-  return { start, more, warm, startComments, moreComments };
+  return { start, more, ensureMediaQueries, warm, startComments, moreComments };
 }

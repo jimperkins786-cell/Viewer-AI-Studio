@@ -66,6 +66,7 @@ export function SearchResultsView() {
     closeComments,
     executeFullSearch,
     loadMoreSearchResults,
+    ensureSearchMediaQueries,
     warmSearch,
     loadMoreSearchCommunities,
     loadMoreSearchUsers,
@@ -238,18 +239,34 @@ export function SearchResultsView() {
     [searchView.users, filterCriteria, hideNsfw],
   );
 
+  // When a non-text media filter is toggled (either in top search pills or Filter panel),
+  // ask Reddit directly for media posts (`self:no` / video hosts) so text RP posts don't drown out videos.
+  useEffect(() => {
+    if (searchView.loading || !searchView.query.trim() || searchView.activeTab !== 'posts') return;
+    void ensureSearchMediaQueries();
+  }, [
+    searchView.loading,
+    searchView.query,
+    searchView.activeTab,
+    searchView.mediaTypes,
+    searchView.mediaFilter,
+    filterCriteria.mediaTypes,
+    ensureSearchMediaQueries,
+  ]);
+
   // Automatically load more search results when an active filter leaves very few matches
   const autoFilterPullRef = useRef<{ key: string; tries: number }>({ key: '', tries: 0 });
   useEffect(() => {
     if (searchView.loading || searchView.loadingMore || !searchView.query.trim()) return;
-    const key = `${searchView.query}|${searchView.activeTab}|${JSON.stringify(filterCriteria)}`;
+    const key = `${searchView.query}|${searchView.activeTab}|${JSON.stringify(filterCriteria)}|${searchView.mediaTypes.join(',')}`;
     if (autoFilterPullRef.current.key !== key) {
       autoFilterPullRef.current = { key, tries: 0 };
     }
-    if (autoFilterPullRef.current.tries >= 3) return;
-    if (searchView.activeTab === 'posts' && filterActive && hydratedPosts.length < 6 && searchView.after) {
+    if (autoFilterPullRef.current.tries >= 4) return;
+    const postFilterActive = filterActive || searchView.mediaTypes.length > 0;
+    if (searchView.activeTab === 'posts' && postFilterActive && hydratedPosts.length < 10 && searchView.after) {
       autoFilterPullRef.current.tries += 1;
-      void loadMoreSearchResults();
+      void loadMoreSearchResults(true);
     } else if (
       searchView.activeTab === 'communities' &&
       directoryFilterActive &&
@@ -273,6 +290,7 @@ export function SearchResultsView() {
     searchView.query,
     searchView.activeTab,
     searchView.after,
+    searchView.mediaTypes,
     searchView.subredditsAfter,
     searchView.usersAfter,
     filterActive,
@@ -1075,10 +1093,23 @@ export function SearchResultsView() {
             <p className="font-display text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
               {searchView.failed
                 ? 'Reddit did not answer'
-                : searchView.after
+                : searchView.loading || searchView.loadingMore
                   ? 'Still looking...'
-                  : `No posts found for ${searchView.query} in ${scopeLabel}`}
+                  : searchView.after
+                    ? 'No matching posts in the results loaded so far'
+                    : `No posts found for ${searchView.query} in ${scopeLabel}`}
             </p>
+            {!(searchView.loading || searchView.loadingMore) && searchView.after && !searchView.failed && (
+              <button
+                type="button"
+                data-testid="search-deeper-filter-btn"
+                onClick={() => void loadMoreSearchResults(true)}
+                className="px-4 py-2 rounded-lg text-xs font-semibold"
+                style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+              >
+                Search deeper
+              </button>
+            )}
             {!searchView.after && (
               <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
                 {searchView.failed
@@ -1263,7 +1294,7 @@ export function SearchResultsView() {
                 <button
                   type="button"
                   disabled={searchView.loadingMore}
-                  onClick={loadMoreSearchResults}
+                  onClick={() => void loadMoreSearchResults(true)}
                   className="px-5 py-2 rounded-xl border text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
                   style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
                 >

@@ -208,7 +208,11 @@ export function FullscreenReel() {
     });
   }, []);
 
+  const isVideoPostRef = useRef(false);
   const mouseAutoHide = settings.reelMouseReveal !== 'click';
+  // Whenever overlays auto-hide/reappear, float them over the full-height stage so moving the mouse
+  // or hiding/showing overlays NEVER rescales or shifts the image/comic/video.
+  const floatingHud = !isDockedBars || mouseAutoHide;
   const revealOnMove = mouseAutoHide;
   const handleStageTap = useCallback(() => {
     // Clicking when the UI is hidden always brings it back (even in mouse-move reveal mode).
@@ -217,8 +221,8 @@ export function FullscreenReel() {
       setCursorHidden(false);
       return;
     }
-    if (isDockedBars || lastPointerTypeRef.current !== 'mouse' || !revealOnMove) toggleHud();
-  }, [hudVisible, isDockedBars, toggleHud, revealOnMove]);
+    if (!floatingHud || !isVideoPostRef.current || lastPointerTypeRef.current !== 'mouse' || !revealOnMove) toggleHud();
+  }, [hudVisible, floatingHud, toggleHud, revealOnMove]);
 
   const hudVisibleRef = useRef(hudVisible);
   hudVisibleRef.current = hudVisible;
@@ -312,9 +316,16 @@ export function FullscreenReel() {
       }
       if (Math.hypot(e.screenX - anchor.x, e.screenY - anchor.y) < 3) return;
       anchor = { x: e.screenX, y: e.screenY };
-      setHudVisible(true);
       setCursorHidden(false);
-      hideWhenIdle();
+      // On comics/images/galleries, moving the mouse freely must NOT unhide the UI overlays
+      // (use center click or double-click when you want them). On videos, moving the mouse reveals
+      // the floating controls without rescaling or exiting fullscreen.
+      if (isVideoPostRef.current) {
+        setHudVisible(true);
+        hideWhenIdle();
+      } else if (hudVisibleRef.current) {
+        hideWhenIdle();
+      }
     };
     const onButton = (e: PointerEvent) => {
       lastPointerTypeRef.current = e.pointerType;
@@ -722,6 +733,7 @@ export function FullscreenReel() {
 
   const activeGalleryMp4 = gallery.length > 0 ? gallery[slideIdx]?.mp4Url : undefined;
   const isVideoPost = Boolean(post.video && (post.mediaKind === 'video' || post.mediaKind === 'gif'));
+  isVideoPostRef.current = isVideoPost;
 
   const isSingleImageStage =
     !isVideoPost &&
@@ -842,14 +854,14 @@ export function FullscreenReel() {
       data-cursor-hidden={cursorHidden ? 'true' : undefined}
       className="fixed inset-0 z-50 bg-[#050608] text-white flex flex-col"
     >
-      {/* Top HUD Bar — docked outside media in Cinema Frame mode, floating in Overlay mode, omitted in Top-Free mode */}
+      {/* Top HUD Bar — floats over media whenever auto-hide is active so overlays never rescale the media */}
       {hudVisible && reelBarMode !== 'top-free' && (
         <div
           data-testid="reel-top-hud"
           className={
-            isDockedBars
+            !floatingHud
               ? 'relative shrink-0 pt-safe border-b border-white/10 bg-[#07080b] z-20'
-              : 'absolute inset-x-0 top-0 pt-safe border-b border-white/10 bg-black/88 backdrop-blur-md z-20'
+              : 'absolute inset-x-0 top-0 pt-safe border-b border-white/10 bg-black/84 backdrop-blur-md z-20'
           }
         >
           <div className="min-h-[46px] px-3 sm:px-4 py-1 flex items-center justify-between gap-2">
@@ -1042,7 +1054,7 @@ export function FullscreenReel() {
             zoomStepSignal={zoomStepSignal}
             oneHandedWheelZoom={settings.reelWheelZoom}
             externalControlsVisible={hudVisible}
-            controlsBottomInset={reelBarMode === 'overlay' ? bottomHudHeight : 0}
+            controlsBottomInset={floatingHud ? bottomHudHeight : 0}
             fitMode={videoFit}
             onZoomChange={handleZoomChange}
             onSwipePastEdge={handleSwipePastEdge}
@@ -1409,15 +1421,15 @@ export function FullscreenReel() {
         )}
       </div>
 
-      {/* Bottom Docked Unified Action Bar — docked below media in Cinema Frame / Top-Free, floating in Overlay */}
+      {/* Bottom Unified Action Bar — floats when auto-hide is active so showing/hiding overlays never rescales media */}
       {hudVisible && (
         <div
           ref={bottomHudRef}
           data-testid="reel-bottom-hud"
           className={
-            isDockedBars
+            !floatingHud
               ? 'relative shrink-0 pb-safe border-t border-white/10 bg-[#07080b] z-20'
-              : 'absolute inset-x-0 bottom-0 pb-safe border-t border-white/10 bg-black/88 backdrop-blur-md z-20'
+              : 'absolute inset-x-0 bottom-0 pb-safe border-t border-white/10 bg-black/84 backdrop-blur-md z-20'
           }
         >
           {reelBarMode === 'top-free' && (

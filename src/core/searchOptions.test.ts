@@ -47,13 +47,44 @@ test('looking only in one place', () => {
 
 test('plus, minus, or', () => {
   const posts = [post('red cat'), post('red cats'), post('red dog'), post('blue cat')];
-  // "red" may be missing, "cat" may not, nor be spelled in another way
-  assert.deepEqual(search(posts, 'red +cat'), ['blue cat', 'red cat']);
+  // In fuzzy mode, +cat requires cat (allowing forms like cats) while rejecting dog; in exact mode it requires exact spelling
+  assert.deepEqual(search(posts, 'red +cat'), ['blue cat', 'red cat', 'red cats']);
   assert.deepEqual(search(posts, 'red +cat', { exact: true }), ['red cat']);
   assert.deepEqual(search(posts, 'red -dog', { exact: true }), ['red cat', 'red cats']);
   assert.deepEqual(search(posts, 'cat OR dog', { exact: true }), ['blue cat', 'red cat', 'red dog']);
   assert.equal(parseSearch('cat | dog').custom, true);
   assert.deepEqual(parseSearch('by:ann sub:r/art site:imgur.com').fields, ['author:ann', 'subreddit:art', 'site:imgur.com']);
+});
+
+test('+required words in fuzzy search require every concept while allowing spelling/form variations and mediaHint queries', () => {
+  const posts = [
+    post('Lana Rhoades cucking her husband'),
+    post('Lana Rhoades cuckold POV'),
+    post('LanaRhoades gets cucked'),
+    post('Lana Rhodes NTR video', { subreddit: 'cuckold' }),
+    post('Lana Rhoades solo interview'), // missing cuck -> MUST be excluded!
+    post('Random cuckold compilation'), // missing Lana Rhoades -> MUST be excluded!
+  ];
+  const matched = search(posts, '+lana +rhoades +cuck');
+  assert.deepEqual(matched, [
+    'Lana Rhoades cucking her husband',
+    'Lana Rhoades cuckold POV',
+    'Lana Rhodes NTR video',
+    'LanaRhoades gets cucked',
+  ]);
+
+  // Exact mode still enforces literal spelling
+  assert.deepEqual(search(posts, '+lana +rhoades +cuck', { exact: true }), []);
+
+  // Video mediaHint asks Reddit directly for non-self video/media posts and OR variations
+  const plan = planSearch(parseSearch('+lana +rhoades +cuck'), {
+    exact: false,
+    sort: 'relevance',
+    t: 'all',
+    mediaHint: 'video',
+  }).map((x) => x.q);
+  assert.ok(plan.some((q) => q.includes('self:no') && q.includes('redgifs.com')));
+  assert.ok(plan.some((q) => q.includes('cuckold') && q.includes('cucking')));
 });
 
 test('score, comments and dates are conditions, not words', () => {

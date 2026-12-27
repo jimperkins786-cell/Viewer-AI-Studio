@@ -106,7 +106,7 @@ function requireSafeOrigin(
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, app: 'viewer', version: '1.6.2' });
+  res.json({ ok: true, app: 'viewer', version: '1.6.3' });
 });
 
 // ============================================================
@@ -1511,7 +1511,7 @@ app.get('/api/desktop/info', (_req, res) => {
   res.json({
     available: Boolean(meta) || canBuildOnDemand,
     filename: DESKTOP_EXE_FILENAME,
-    version: '1.6.2',
+    version: '1.6.3',
     sizeBytes: meta?.sizeBytes ?? 0,
     builtAt: meta?.builtAt ?? null,
     sha256: meta?.sha256 ?? null,
@@ -1532,7 +1532,7 @@ app.post('/api/desktop/prepare', requireSafeOrigin, async (_req, res) => {
   res.json({
     available: true,
     filename: DESKTOP_EXE_FILENAME,
-    version: '1.6.2',
+    version: '1.6.3',
     sizeBytes: meta.sizeBytes,
     builtAt: meta.builtAt,
     sha256: meta.sha256,

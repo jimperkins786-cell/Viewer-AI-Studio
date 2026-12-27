@@ -98,6 +98,10 @@ const SAME_MEANING = [
   'boobs tits breasts boobies',
   'ass butt booty',
   'blowjob bj oral',
+  'cuck cuckold cucking cucked cucks cuckolding cuckoldry ntr',
+  'bbc blacked',
+  'threesome ffm mmf',
+  'lesbian yuri',
   'girl woman lady',
   'guy man dude',
   'couple duo pair',
@@ -196,13 +200,15 @@ export function spellings(word: string): string[] {
 }
 
 /** One question for every way the search could be spelled, or null when there is only one. */
-function looseSpelling(p: ParsedSearch, field = 'title'): { text: string; title: string } | null {
+function looseSpelling(p: ParsedSearch, field = 'title', fuzzyRequired = false): { text: string; title: string } | null {
   // Reddit reads 512 characters at most, so only the longest word is taken apart in a long search
   const longest = [...p.words].sort((a, b) => b.length - a.length)[0];
-  const groups = p.words.map((w) => (p.required.includes(w) || (p.words.length > 2 && w !== longest) ? [w] : spellings(w)));
+  const groups = p.words.map((w) =>
+    (!fuzzyRequired && p.required.includes(w)) || (p.words.length > 2 && w !== longest) ? [w] : spellings(w),
+  );
   const any = (group: string[]) => (group.length > 1 ? `(${group.join(' OR ')})` : group[0]);
   const ways = [groups.map(any).join(' ')];
-  // "spider man" is also written as one word
+  // "spider man" or "lana rhoades" is also written as one word
   for (let i = 0; i + 1 < p.words.length && i < 3; i += 1) {
     if (![p.words[i], p.words[i + 1]].every((w) => /^\p{L}{3,}$/u.test(w))) continue;
     ways.push([...p.words.slice(0, i), p.words[i] + p.words[i + 1], ...p.words.slice(i + 2)].join(' '));
@@ -214,11 +220,39 @@ function looseSpelling(p: ParsedSearch, field = 'title'): { text: string; title:
   return { text: [...quoted, text].join(' '), title };
 }
 
+export type SearchMediaHint = 'media' | 'video' | 'photo' | 'gallery';
+
+const VIDEO_SITES_CLAUSE = '(site:redgifs.com OR site:v.redd.it OR site:imgur.com OR site:streamable.com)';
+
+/** Builds a combined OR query covering word variations/synonyms (e.g. cuck -> cuck OR cuckold OR cucking OR cucked). */
+function buildVariationOrQuery(p: ParsedSearch): string | null {
+  if (p.words.length === 0) return null;
+  let expanded = false;
+  const parts = p.words.map((w) => {
+    const lower = w.toLowerCase();
+    const s = stem(lower);
+    const group = SAME_MEANING.find((g) => g.some((x) => x === lower || stem(x) === s));
+    if (!group) return w;
+    // Include morphological forms too (cucking, cucked, cuckold) because Reddit's search index does not always stem them
+    const forms = group.filter((x) => x !== lower).slice(0, 4);
+    if (forms.length === 0) return w;
+    expanded = true;
+    return `(${[w, ...forms].join(' OR ')})`;
+  });
+  if (!expanded) return null;
+  const joined = [...p.phrases.map(quote), ...parts].join(' ');
+  return joined.length < 420 ? joined : null;
+}
+
 /** The questions to ask Reddit, most useful first. */
-export function planSearch(p: ParsedSearch, opts: Matching & { sort: SearchSort; t: TimeWindow }): SearchQuery[] {
-  const { sort, t } = opts;
+export function planSearch(
+  p: ParsedSearch,
+  opts: Matching & { sort: SearchSort; t: TimeWindow; mediaHint?: SearchMediaHint },
+): SearchQuery[] {
+  const { sort, t, mediaHint } = opts;
   const places = PLACES.filter((x) => opts.places?.includes(x.id));
   const tail = [...p.fields, ...p.excluded.map((x) => `-${/\s/.test(x) ? quote(x) : x}`)].join(' ');
+  const hasSelfField = p.fields.some((f) => /^-?self:/i.test(f));
   const out: SearchQuery[] = [];
   const add = (q: string, s: SearchSort, trust: number) => {
     const full = [q, tail].filter(Boolean).join(' ').trim();
@@ -234,9 +268,12 @@ export function planSearch(p: ParsedSearch, opts: Matching & { sort: SearchSort;
   const quoted = p.phrases.map(quote);
   const terms = [...p.phrases, ...p.words];
   const base = [...quoted, ...p.words].join(' ');
+  const fuzzy = !onlyAsTyped(opts);
+  const varOr = fuzzy && forgives(opts, 'forms') ? buildVariationOrQuery(p) : null;
+
   if (places.length > 0 && terms.length > 0) {
     for (const { field } of places) {
-      const spelled = forgives(opts, 'marks') ? looseSpelling(p, field) : null;
+      const spelled = forgives(opts, 'marks') ? looseSpelling(p, field, fuzzy) : null;
       const strict = inField(field, terms);
       add(strict, 'relevance', 1);
       if (spelled && spelled.title.length < 400) add(spelled.title, 'relevance', 0.95);
@@ -251,9 +288,28 @@ export function planSearch(p: ParsedSearch, opts: Matching & { sort: SearchSort;
     if (Object.keys(p.limits).length > 0) add('(self:yes OR self:no)', sort === 'relevance' ? 'top' : sort, 1);
     return out;
   }
+
+  // When a non-text media filter is active (e.g. Videos / Photos / All media), ask Reddit directly
+  // for non-self media posts first so text RP/discussion threads never drown out the results.
+  if (mediaHint && !hasSelfField && terms.length > 0) {
+    const mediaBase = varOr || base;
+    if (mediaHint === 'video') {
+      add(`${mediaBase} self:no ${VIDEO_SITES_CLAUSE}`, 'relevance', 1);
+      add(`${mediaBase} self:no`, 'relevance', 0.98);
+      add(`${mediaBase} self:no`, sort === 'relevance' ? 'top' : sort, 0.85);
+    } else {
+      add(`${mediaBase} self:no`, 'relevance', 1);
+      add(`${mediaBase} self:no`, sort === 'relevance' ? 'top' : sort, 0.85);
+    }
+  }
+
   add(base, 'relevance', 1);
-  const loose = forgives(opts, 'marks') ? looseSpelling(p) : null;
+  const loose = forgives(opts, 'marks') ? looseSpelling(p, 'title', fuzzy) : null;
   if (loose && loose.text.length < 400) add(loose.text, 'relevance', 0.95);
+  if (varOr) {
+    add(varOr, 'relevance', 0.94);
+    add(varOr, sort === 'relevance' ? 'top' : sort, 0.72);
+  }
   if (terms.length === 0) {
     if (sort !== 'relevance') add('', sort, 1);
     return out;
@@ -276,7 +332,7 @@ export function planSearch(p: ParsedSearch, opts: Matching & { sort: SearchSort;
     }
     let extra = 0;
     for (const w of p.words) {
-      if (p.required.includes(w)) continue;
+      if (!fuzzy && p.required.includes(w)) continue;
       for (const other of similarWords(w).slice(0, adult.includes(w) ? 1 : 2)) {
         if (extra >= 3) break;
         extra += 1;
@@ -418,11 +474,60 @@ function wordFit(h: Haystack, post: RedditPost, word: string, m: Matching = FUZZ
   if (forms && !together && s.every((x) => h.titleStems.has(x))) return 0.9;
   if (forms && !m.places?.length && ADULT_ONLY.has(lower) && post.over18) return 0.85;
   if (forms && similarWords(word).some((x) => h.titleStems.has(stem(x)))) return 0.7;
+  if (forms && lower.length >= 4) {
+    for (const tw of h.titleWords) if (tw.startsWith(lower)) return 0.82;
+  }
   if (marks && lower.length > 3 && h.sub.includes(stem(squash(lower)))) return 0.7;
   if (together ? hasPhrase(h, word, true) : parts.every((x) => h.textWords.has(x))) return 0.6;
   if (forms && !together && s.every((x) => h.textStems.has(x))) return 0.5;
+  if (forms && lower.length >= 4) {
+    for (const tw of h.textWords) if (tw.startsWith(lower)) return 0.45;
+  }
   // Long stories are only read at the start: what they are about is said there
   return marks && otherSpelling(h.text.slice(0, 1500), word, true) ? 0.5 : 0;
+}
+
+/**
+ * Checks whether a `+word` required term is present.
+ * In Exact mode it requires the exact word; in Fuzzy mode (default) the concept MUST still be present
+ * while allowing word forms/compounds (cuck -> cucking/cuckold/cucked/ntr), joined names (LanaRhoades),
+ * subreddit names (r/cuckold), and small spelling variations (Rhoades -> Rhodes).
+ */
+function requiredWordMatches(
+  h: Haystack,
+  post: RedditPost,
+  word: string,
+  p: ParsedSearch,
+  opts: Matching,
+): boolean {
+  if (hasPhrase(h, word, true)) return true;
+  if (onlyAsTyped(opts)) return false;
+  if (wordFit(h, post, word, opts) > 0) return true;
+  const lower = word.toLowerCase();
+  if (forgives(opts, 'forms') && lower.length >= 4) {
+    if (h.sub.includes(lower)) return true;
+    for (const tw of h.titleWords) if (tw.startsWith(lower)) return true;
+    for (const tw of h.textWords) if (tw.startsWith(lower)) return true;
+  }
+  if (forgives(opts, 'marks')) {
+    const idx = p.words.indexOf(word);
+    const pairs = [
+      idx > 0 ? squash(p.words[idx - 1] + word) : '',
+      idx >= 0 && idx + 1 < p.words.length ? squash(word + p.words[idx + 1]) : '',
+    ].filter((j) => j.length > 5);
+    for (const joined of pairs) {
+      if (
+        h.titleWords.has(joined) ||
+        h.titleStems.has(stem(joined)) ||
+        h.textWords.has(joined) ||
+        h.sub.includes(joined)
+      ) {
+        return true;
+      }
+    }
+  }
+  if (forgives(opts, 'typos') && lower.length >= 4 && nearestWord(h.title, word)) return true;
+  return false;
 }
 
 /** The word is there with these capitals, in whatever spelling the search allows. */
@@ -568,7 +673,7 @@ export function orderSearch(
       if (!matchesExactly(post, exact ? p : { ...p, words: [] }, false, opts)) continue;
     }
     if (!p.custom) {
-      if (!p.required.every((w) => hasPhrase(h, w, true))) continue;
+      if (!p.required.every((w) => requiredWordMatches(h, post, w, p, opts))) continue;
       if (!exact && !forgives(opts, 'caps') && !p.words.every((w) => hasCapitals(h, w, opts))) continue;
     }
     // Reddit has worked out OR and brackets, but it knows nothing of the choices made here

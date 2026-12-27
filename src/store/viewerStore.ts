@@ -1984,7 +1984,8 @@ export interface ViewerStoreState {
     places?: SearchPlace[];
     exact?: boolean;
   }) => Promise<void>;
-  loadMoreSearchResults: () => Promise<void>;
+  loadMoreSearchResults: (forceFetch?: boolean) => Promise<void>;
+  ensureSearchMediaQueries: () => Promise<void>;
   /** Starts a search that will probably be made, without showing anything. */
   warmSearch: (query: string, scope: SearchScope, targetSub?: string) => void;
   loadMoreSearchCommunities: () => Promise<void>;
@@ -3696,7 +3697,8 @@ const store = create<ViewerStoreState>((set, get) => ({
     await searchEngine.start();
   },
 
-  loadMoreSearchResults: () => searchEngine.more(),
+  loadMoreSearchResults: (forceFetch) => searchEngine.more(forceFetch),
+  ensureSearchMediaQueries: () => searchEngine.ensureMediaQueries(),
   warmSearch: (query, scope, targetSub) => searchEngine.warm(query, scope, normalizeSubKey(targetSub || '')),
 
   loadMoreSearchCommunities: async () => {
