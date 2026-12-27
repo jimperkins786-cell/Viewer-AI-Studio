@@ -1,9 +1,10 @@
 import React from 'react';
+import { onlyAsTyped } from '../core/searchOptions';
 import { useViewerStore } from '../store/viewerStore';
 
-/** Search for the words as typed, or for similar ones too. The choice is remembered. */
+/** Fuzzy search by default; pressed, only the words as typed. The choice is remembered. */
 export function ExactWordsToggle({ onChange }: { onChange: (exact: boolean) => void }) {
-  const exact = useViewerStore((s) => s.settings.searchExact);
+  const exact = useViewerStore((s) => onlyAsTyped({ exact: s.settings.searchExact, strict: s.settings.searchStrict }));
   return (
     <button
       type="button"
@@ -12,12 +13,12 @@ export function ExactWordsToggle({ onChange }: { onChange: (exact: boolean) => v
       aria-label="Exact words only"
       title={
         exact
-          ? 'Only posts with exactly these words. Click to include similar words.'
-          : 'Similar words count too. Click for exactly these words. "Quotes" also match capitals.'
+          ? 'Only exactly these words. Click for fuzzy search.'
+          : 'Fuzzy: "omniman" also finds "Omni-Man". Click for exactly these words, or put a phrase in "quotes".'
       }
       data-testid="exact-words-toggle"
       onClick={() => onChange(!exact)}
-      className="shrink-0 min-h-[28px] px-2 rounded-lg border text-[11px] font-semibold transition-colors"
+      className="shrink-0 min-h-[28px] px-2.5 rounded-full border text-[11px] font-semibold transition-colors"
       style={{
         borderColor: exact ? 'var(--accent)' : 'var(--border-subtle)',
         backgroundColor: exact ? 'var(--accent-soft)' : 'transparent',

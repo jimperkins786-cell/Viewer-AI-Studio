@@ -28,6 +28,7 @@ import {
   X,
   Sparkles,
 } from 'lucide-react';
+import { findNames } from '../core/fuzzy';
 import { isNativeCapacitor } from '../core/apiClient';
 import { newFromCreators, useViewerStore } from '../store/viewerStore';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -162,13 +163,13 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
   const filteredSubscribedSubs = useMemo(() => {
     const q = subFilterQuery.trim().toLowerCase().replace(/^\/?r\//i, '');
     if (!q) return account.subscribedSubs;
-    return account.subscribedSubs.filter((s) => s.toLowerCase().includes(q));
+    return findNames(account.subscribedSubs, q, (s) => s);
   }, [account.subscribedSubs, subFilterQuery]);
 
   const filteredFollowedUsers = useMemo(() => {
     const q = userFilterQuery.trim().toLowerCase().replace(/^\/?u\//i, '');
     if (!q) return followedUsers;
-    return followedUsers.filter((u) => u.toLowerCase().includes(q));
+    return findNames(followedUsers, q, (u) => u);
   }, [followedUsers, userFilterQuery]);
 
   const navItemClass = (active: boolean) =>

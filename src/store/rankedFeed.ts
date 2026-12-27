@@ -164,7 +164,8 @@ export function rankedFeedPosts(st: ViewerStoreState): RankedPost[] {
       s.suppressCrossSessionDupes, s.reduceSpamFloods, s.enableReverseScroll, st.subFilter,
       st.activeFlairFilters, st.excludedFlairFilters, st.nsfwFilter, st.inlineQuery, st.excludeWords,
       st.mediaFilter, st.mediaTypes, st.minScore, st.hasSoundOnly, st.durationFilter, st.mutedUsers,
-      st.viewedMediaUrls, st.reverseOrder, st.windowAnchor, st.anchorClimbActive,
+      // Changes with every picture scrolled past, so only looked at when it matters
+      s.suppressCrossSessionDupes ? st.viewedMediaUrls : null, st.reverseOrder, st.windowAnchor, st.anchorClimbActive,
       st.hasSoundOnly || st.durationFilter !== 'all' ? st.videoFactsVersion : 0,
     ],
     () => {

@@ -5,6 +5,7 @@ import {
   createLimiter,
   createListingFetcher,
   FIRST_PAGE_CURSOR,
+  joinListings,
   planListingGroups,
   type CachedListing,
 } from './listingFetcher';
@@ -204,4 +205,42 @@ test('limiter never runs more than its size at once', async () => {
     ),
   );
   assert.equal(peak, 3);
+});
+
+test('a small page already loaded does not answer for a large one, and urgent requests go first', async () => {
+  const { fetchListings, calls } = setup({ cats: ids('cats', 200) });
+  const base = { subs: ['cats'], sort: 'top' as const, t: 'week' as const };
+  assert.equal((await fetchListings({ ...base, limit: 30 })).postsBySub.cats.length, 30);
+  assert.equal((await fetchListings({ ...base, limit: 100 })).postsBySub.cats.length, 100);
+  assert.equal(calls.length, 2);
+  const run = createLimiter(1);
+  const order: string[] = [];
+  const add = (name: string, urgent?: boolean) => run(async () => void order.push(name), urgent);
+  await Promise.all([add('a'), add('b'), add('c'), add('d', true)]);
+  assert.deepEqual(order, ['a', 'd', 'b', 'c']);
+});
+
+test('answers that came in together are joined', async () => {
+  const { fetchListings } = setup({ a: ids('a', 3), b: ids('b', 40) });
+  const get = (sub: string) => fetchListings({ subs: [sub], sort: 'top', t: 'week', limit: 30 });
+  const joined = joinListings([await get('a'), await get('b')]);
+  assert.deepEqual([joined.postsBySub.a.length, joined.postsBySub.b.length], [3, 30]);
+  assert.deepEqual(joined.exhaustedSubs, ['a']);
+  assert.deepEqual(joined.soloSubs, ['a', 'b']);
+  assert.equal(joined.cursorsBySub.b, 't3_b_29');
+});
+
+test('a community Reddit refused for asking too much is still to be asked, not unavailable', async () => {
+  let refuse = true;
+  const { fetchListings } = setup(
+    { cats: ids('cats', 3), dogs: ids('dogs', 3) },
+    { fail: (p) => refuse && p.includes('dogs') && 'Reddit API error 429' },
+  );
+  const base = { subs: ['cats', 'dogs'], sort: 'hot' as const, t: 'week' as const };
+  const first = await fetchListings(base);
+  assert.deepEqual(first.deferredSubs, ['dogs']);
+  assert.deepEqual(first.errorsBySub, {});
+  refuse = false;
+  const second = await fetchListings({ ...base, subs: first.deferredSubs! });
+  assert.equal(second.postsBySub.dogs.length, 3);
 });

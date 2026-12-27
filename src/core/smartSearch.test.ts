@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addToPool, countOtherCapitals, matchesExactly, orderSearch, parseSearch, planSearch, similarWords, stem, type SearchPool } from './smartSearch';
-import type { RedditPost } from './types';
+import { addToPool, correctedSearch, countOtherCapitals, matchesExactly, orderCommunities, orderSearch, parseSearch, planSearch, similarWords, spellingsFound, stem, type SearchPool } from './smartSearch';
+import type { RedditPost, SubredditAbout } from './types';
 
 let n = 0;
 const post = (title: string, over: Partial<RedditPost> = {}): RedditPost =>
@@ -71,4 +71,48 @@ test('the questions asked', () => {
     assert.ok(plan.length >= 1 && plan.length <= 9, q);
     assert.ok(plan.every((x) => x.q.length > 0));
   }
+});
+
+test('fuzzy: other spellings and slips are found, after what is spelled as typed', () => {
+  const list = poolOf(post('Omni-Man kills', { score: 5000 }), post('Omni Man art'), post('omniman figure'), post('Superman'), post('Batman and more'));
+  assert.deepEqual(titles(orderSearch(list, parseSearch('omniman'), { exact: false, sort: 'relevance' })).slice(0, 3).sort(), ['Omni Man art', 'Omni-Man kills', 'omniman figure'].sort());
+  const typed = titles(orderSearch(list.slice(0, 4), parseSearch('omnimam'), { exact: false, sort: 'top' }));
+  assert.equal(typed[0], 'Omni-Man kills');
+  assert.deepEqual(titles(orderSearch(list, parseSearch('omniman'), { exact: true, sort: 'relevance' })), ['omniman figure']);
+  const joined = poolOf(post('Spiderman suit'), post('A man in a suit'));
+  assert.equal(titles(orderSearch(joined, parseSearch('spider man'), { exact: false, sort: 'relevance' }))[0], 'Spiderman suit');
+});
+
+test('slips are not forgiven when enough is spelled as typed', () => {
+  const houses = Array.from({ length: 8 }, (_, i) => post(`House ${i}`));
+  const list = poolOf(...houses, post('Horse'), post('Horse riding'));
+  for (const h of list) h.rank = 0.5;
+  assert.ok(!titles(orderSearch(list, parseSearch('house'), { exact: false, sort: 'top' })).some((t) => t.startsWith('Horse')));
+});
+
+test('fuzzy questions ask for the other spellings, exact ones do not', () => {
+  const ask = (q: string, exact = false) => planSearch(parseSearch(q), { exact, sort: 'relevance', t: 'all' }).map((x) => x.q);
+  assert.ok(ask('omniman')[1].includes('"omni man"'));
+  assert.equal(ask('omni-man')[1], '(omni-man OR omniman)');
+  assert.ok(ask('spider man')[1].includes('spiderman'));
+  assert.ok(ask('omniman -fight').every((q) => q.endsWith('-fight')));
+  assert.ok(ask('omniman', true).every((q) => !q.includes('omni man')));
+  for (const q of ['extraordinarily incomprehensible transformation machinery '.repeat(6), 'mechanicalkeyboards switches']) {
+    assert.ok(ask(q.trim()).slice(1, 2).every((x) => x.length < 512));
+  }
+});
+
+test('what was meant is learned from the answers', () => {
+  const answers = [post('Omni-Man wins'), post('Omni Man art'), post('Mark')];
+  assert.deepEqual(correctedSearch(answers, parseSearch('omnimam fan'))?.words, ['omniman', 'fan']);
+  assert.equal(correctedSearch([...answers, post('omnimam')], parseSearch('omnimam')), null);
+  assert.deepEqual(spellingsFound(answers, parseSearch('omniman')).sort(), ['omni man', 'omni-man']);
+});
+
+test('communities: near names in fuzzy, only the words in exact', () => {
+  const sub = (name: string, title = '') => ({ name, title, publicDescription: '', subscribers: 1000 }) as SubredditAbout;
+  const subs = [sub('Invincible', 'Omni things'), sub('Omni_man'), sub('keyboards'), sub('MechanicalKeyboards')];
+  assert.equal(orderCommunities(subs, parseSearch('omniman'))[0].name, 'Omni_man');
+  assert.equal(orderCommunities(subs, parseSearch('mechanicalkeybords'))[0].name, 'MechanicalKeyboards');
+  assert.deepEqual(orderCommunities(subs, parseSearch('mechanical'), true).map((s) => s.name), ['MechanicalKeyboards']);
 });

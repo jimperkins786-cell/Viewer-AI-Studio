@@ -19,10 +19,13 @@ export function FloatingMenu({ anchor, width, onClose, label, origin, children }
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
-  useLayoutEffect(() => {
+  const anchorTop = useRef(0);
+  const put = useRef(() => {});
+  put.current = () => {
     const a = anchor.current?.getBoundingClientRect();
     const el = ref.current;
     if (!a || !el) return;
+    anchorTop.current = a.top;
     const nav = document.querySelector<HTMLElement>('[data-bottom-nav]')?.getBoundingClientRect();
     const bottom = nav && nav.height > 0 ? nav.top : window.innerHeight;
     const above = a.top - GAP * 2;
@@ -35,7 +38,8 @@ export function FloatingMenu({ anchor, width, onClose, label, origin, children }
       maxHeight: Math.max(120, up ? above : below),
       ...(up ? { bottom: window.innerHeight - a.top + GAP } : { top: a.bottom + GAP }),
     });
-  }, [anchor, width]);
+  };
+  useLayoutEffect(() => put.current(), [anchor, width]);
 
   useEffect(() => {
     const inside = (e: Event) => {
@@ -46,7 +50,11 @@ export function FloatingMenu({ anchor, width, onClose, label, origin, children }
       if (!inside(e)) closeRef.current();
     };
     const onScroll = (e: Event) => {
-      if (!ref.current?.contains(e.target as Node)) closeRef.current();
+      if (ref.current?.contains(e.target as Node)) return;
+      // Something else scrolled: the menu still sits at its button
+      const top = anchor.current?.getBoundingClientRect().top;
+      if (top !== undefined && Math.abs(top - anchorTop.current) < 3) return;
+      closeRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
@@ -54,7 +62,8 @@ export function FloatingMenu({ anchor, width, onClose, label, origin, children }
       closeRef.current();
       anchor.current?.querySelector('button')?.focus();
     };
-    const onResize = () => closeRef.current();
+    // The keyboard of a phone sliding away is a resize too
+    const onResize = () => put.current();
     document.addEventListener('pointerdown', onDown, true);
     document.addEventListener('scroll', onScroll, { capture: true, passive: true });
     document.addEventListener('keydown', onKey, true);

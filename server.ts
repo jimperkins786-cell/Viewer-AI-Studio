@@ -51,6 +51,7 @@ import {
   resolveStreamableVideoUrl,
   saveServerPrefs,
   saveServerStats,
+  fetchCommentList,
   searchPosts,
   searchSubreddits,
   searchUsers,
@@ -66,6 +67,7 @@ import {
 import type { ActivityStatsLedger } from './src/core/activityStats';
 import { KEPT_ID } from './src/core/keptMedia';
 import { isSafeDownloadUrl, normalizeRedditPost } from './src/core/mediaResolver';
+import type { CommentListAsk } from './src/core/commentSearch';
 import { normalizeSubKey } from './src/core/ranking';
 import type { CommentSort, InboxBox, RedditPost, SortMode, TimeWindow } from './src/core/types';
 
@@ -308,6 +310,26 @@ app.get('/api/comments', async (req, res) => {
   try {
     const result = await fetchPostComments(permalink, sort, refresh);
     res.json(result);
+  } catch (err) {
+    const status = (err as { status?: number }).status || 502;
+    res.status(status >= 400 && status < 600 ? status : 502).json({
+      error: err instanceof Error ? err.message : 'Failed to load comments from Reddit.',
+    });
+  }
+});
+
+app.get('/api/comment-list', async (req, res) => {
+  const text = (name: string) => (typeof req.query[name] === 'string' ? (req.query[name] as string) : '');
+  try {
+    res.json(
+      await fetchCommentList({
+        subs: text('subs').split(',').filter(Boolean),
+        author: text('author'),
+        sort: (text('sort') || 'new') as CommentListAsk['sort'],
+        t: (text('t') || 'all') as TimeWindow,
+        after: text('after') || null,
+      }),
+    );
   } catch (err) {
     const status = (err as { status?: number }).status || 502;
     res.status(status >= 400 && status < 600 ? status : 502).json({

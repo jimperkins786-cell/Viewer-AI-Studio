@@ -24,6 +24,7 @@ import type { ActivityStatsLedger } from './activityStats';
 import type { SearchHistoryEntry } from './searchHistory';
 import { getNativeRedditClient } from './nativeRedditClient';
 import { getMediaAccelerator } from './mediaAccelerator';
+import type { CommentListAnswer, CommentListAsk } from './commentSearch';
 
 export interface ApkBuildInfo {
   available: boolean;
@@ -291,6 +292,15 @@ export const apiClient = {
     const qs = new URLSearchParams({ permalink, sort });
     if (refresh) qs.set('refresh', '1');
     return jsonFetch<CommentsApiResponse>(`/api/comments?${qs.toString()}`);
+  },
+
+  /** The newest comments of some communities, or those of one person. */
+  fetchCommentList(ask: CommentListAsk): Promise<CommentListAnswer> {
+    if (isNativeCapacitor()) return getNativeRedditClient().fetchCommentList(ask);
+    const qs = new URLSearchParams();
+    for (const key of ['author', 'sort', 't', 'after'] as const) if (ask[key]) qs.set(key, ask[key] as string);
+    if (ask.subs?.length) qs.set('subs', ask.subs.join(','));
+    return jsonFetch(`/api/comment-list?${qs.toString()}`);
   },
 
   fetchMoreComments(linkFullName: string, childrenIds: string[], sort: CommentSort): Promise<{ comments: CommentNode[] }> {

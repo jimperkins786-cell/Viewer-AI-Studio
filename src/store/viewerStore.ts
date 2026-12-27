@@ -12,15 +12,18 @@ import {
   type PersistedPrefsPayload,
   type PostsApiResponse,
 } from '../core/apiClient';
-import { depthCutoff, sourcesToDeepen } from '../core/feedDepth';
+import { coverageOf } from '../core/coverage';
+import { depthCutoff, firstPageSize, sourcesToDeepen } from '../core/feedDepth';
 import {
   createFeedSession,
   extendFeedSession,
   makeSessionKey,
   SESSION_BLOCK_SIZE,
+  trimFeedSession,
   type FeedSession,
 } from '../core/feedSession';
 import { emptySnapshot, mergeListings, type FeedSnapshot } from '../core/feedSnapshot';
+import { isDeadEndMessage, isRateLimitMessage, joinListings } from '../core/listingFetcher';
 import {
   loadDurableLedger,
   MAX_LOCAL_READ_IDS,
@@ -56,6 +59,8 @@ import { dropKept, keepPosts, keepSettingsChanged, originalOf, startKeeping } fr
 import { setErrorLog } from '../core/errorLog';
 import { installUndo } from './undo';
 import { createSearchEngine, SEARCH_PAGE } from './searchEngine';
+import { onlyAsTyped, withExact, type SearchDifference, type SearchPlace } from '../core/searchOptions';
+import { orderCommunities, parseSearch, plainWords } from '../core/smartSearch';
 import {
   feedSortScope,
   resolveDefaultKeepSaved,
@@ -189,6 +194,7 @@ import {
   type RandomSubMode,
   type RankedPost,
   type RankingAlgorithm,
+  type FoundComment,
   type RedditPost,
   type SavedFolder,
   type SmartFolderRule,
@@ -1334,7 +1340,7 @@ const prefsTracker = new PrefsTracker(
 
 export type SearchScope = 'reddit' | 'subreddit' | 'feed';
 export type SearchSortOption = 'relevance' | 'top' | 'new' | 'hot' | 'comments';
-export type SearchResultTab = 'posts' | 'communities' | 'users';
+export type SearchResultTab = 'posts' | 'comments' | 'communities' | 'users';
 
 export interface SearchViewState {
   query: string;
@@ -1362,6 +1368,18 @@ export interface SearchViewState {
   showNsfw: boolean;
   /** Posts that a quoted search leaves out only because of capitals. */
   otherCapitals: number;
+  /** Where in a post to look. Empty is anywhere. */
+  places: SearchPlace[];
+  comments: FoundComment[];
+  commentsVisible: number;
+  commentsLoading: boolean;
+  commentsLoadingMore: boolean;
+  commentsMore: boolean;
+  /** How many discussions were read for the comments. */
+  commentsRead: number;
+  commentsFailed: boolean;
+  /** How the found posts spell the search where that differs from what was typed. */
+  otherSpellings: string[];
   previousSection: AppSection;
   hasSearched: boolean;
 }
@@ -1548,6 +1566,8 @@ export interface ViewerStoreState {
     sort?: SearchSortOption;
     timeWindow?: TimeWindow;
     tab?: SearchResultTab;
+    strict?: SearchDifference[];
+    places?: SearchPlace[];
     exact?: boolean;
   }) => Promise<void>;
   loadMoreSearchResults: () => Promise<void>;
@@ -1556,6 +1576,8 @@ export interface ViewerStoreState {
   loadMoreSearchCommunities: () => Promise<void>;
   loadMoreSearchUsers: () => Promise<void>;
   setSearchTab: (tab: SearchResultTab) => void;
+  setSearchPlaces: (places: SearchPlace[]) => void;
+  loadMoreSearchComments: () => Promise<void>;
   setSearchMediaFilter: (filter: MediaFilter) => void;
   setSearchMediaTypes: (types: MediaTypeToken[]) => void;
   toggleSearchMediaType: (token: MediaTypeToken) => void;
@@ -1774,7 +1796,10 @@ export interface ViewerStoreState {
   importBackupJson: (jsonText: string) => boolean;
 
   // Overlays & History Navigation
-  openComments: (post: RedditPost) => void;
+  /** With a comment's id, its discussion opens at that comment. */
+  openComments: (post: RedditPost, commentId?: string) => void;
+  openFoundComment: (comment: FoundComment) => Promise<void>;
+  activeCommentFocus: string | null;
   closeComments: () => void;
   setActiveCommentsFullscreen: (full: boolean) => void;
   openUserProfile: (username: string) => void;
@@ -1847,8 +1872,8 @@ export interface FeedTarget {
 
 /** Posts beyond the visible ones that are kept ready and in final order. */
 const DEPTH_MARGIN = 60;
-/** Cold-start solo wave: fetch 20 sources in parallel, render at 10 arrivals or 1.2s. */
-const FIRST_WAVE_SOLO = 20;
+/** Cold-start solo wave: fetch 32 sources in parallel, render at 10 arrivals or 1.2s. */
+const FIRST_WAVE_SOLO = 32;
 const FIRST_WAVE_MIN_ARRIVALS = 10;
 const SOFT_DEADLINE_MS = 1200;
 /** Background loading pauses until rate-limit reset once remaining drops to this floor. */
@@ -1910,8 +1935,8 @@ function planFeed(st: ViewerStoreState, target: FeedTarget = {}): FeedPlan | nul
     mode,
     subs: ordered,
     firstWave: mode === 'subs' ? ordered.slice(0, FIRST_WAVE_SOLO) : ordered,
-    // Rate limit counts requests, not posts: always request limit=100 per solo source fetch
-    limit: 100,
+    // Random Pick draws from all 100 posts of a community, the other orders only ever need the best few
+    limit: mode === 'subs' && st.algorithm !== 'random' ? firstPageSize(ordered.length) : 100,
     sort,
     t,
   };
@@ -2003,6 +2028,28 @@ function ensureCommittedSession(
 
   if (extended === existing) return st.feedSessions;
   return pruneSessionsMap({ ...st.feedSessions, [key]: extended });
+}
+
+/** Cards just below the screen are left alone too: they are about to be scrolled to. */
+const UNSEEN_MARGIN = 4;
+
+/** Puts the part of the feed that has not been on screen yet in order again. */
+function reorderUnseen(
+  st: ViewerStoreState,
+  session: FeedSession,
+  seenIds: string[],
+): Record<string, FeedSession> {
+  // Take Turns and Random promise a fixed order, and the reel walks through posts further down
+  const fixed = st.algorithm === 'round-robin' || st.algorithm === 'random';
+  if (fixed || st.reverseOrder || st.reelContext || st.section !== 'feed') return st.feedSessions;
+  const seen = new Set(seenIds);
+  let keep = 0;
+  session.committed.forEach((id, i) => {
+    if (seen.has(id)) keep = i + 1;
+  });
+  const trimmed = trimFeedSession(session, keep + UNSEEN_MARGIN, (id) => st.entities[`t3_${id}`]?.subreddit);
+  if (trimmed === session) return st.feedSessions;
+  return ensureCommittedSession({ ...st, feedSessions: { ...st.feedSessions, [session.key]: trimmed } });
 }
 
 function currentSnapshot(st: ViewerStoreState): FeedSnapshot {
@@ -2186,7 +2233,8 @@ function applyListing(
       for (const rawKey of soloList) {
         const subKey = normalizeSubKey(rawKey);
         const posts = resp.postsBySub[subKey] || resp.postsBySub[rawKey];
-        if (!posts) continue;
+        // A banned or private community is not one without posts
+        if (!posts || ('errorsBySub' in resp && resp.errorsBySub[subKey])) continue;
         catalogBatch.push({
           source: subKey,
           sort: plan.sort,
@@ -2228,12 +2276,14 @@ function applyListing(
       };
       const existingSession = cur.feedSessions[activeFeedSessionKey(draftState)];
       const hasCommittedAlready = Boolean(existingSession && existingSession.committed.length > 0);
-      // Only commit a fresh initial block if explicit resetView OR session has nothing committed yet.
-      // Late-arriving background waves NEVER reorder or rewrite committed IDs!
+      // Late-arriving background waves NEVER move what the user has already seen. Everything below that
+      // is put in order again, so new communities take their place without anyone asking for it.
       const nextSessions =
         opts.resetView || !hasCommittedAlready
           ? ensureCommittedSession(draftState, { reset: Boolean(opts.resetView) })
-          : cur.feedSessions;
+          : opts.isBackgroundWave && newlyArrivedCommunities > 0
+            ? reorderUnseen(draftState, existingSession, locked)
+            : cur.feedSessions;
       const shouldIncrementPending =
         Boolean(opts.isBackgroundWave && hasCommittedAlready && newlyArrivedCommunities > 0);
 
@@ -2273,64 +2323,127 @@ async function sleepAbortable(ms: number, isCurrent: () => boolean): Promise<boo
   return isCurrent();
 }
 
+/** Failures that may pass leave a community waiting, so sampling asks for it again. */
+function askAgainLater<T extends PostsApiResponse | HomeApiResponse>(resp: T): T {
+  if (!('errorsBySub' in resp)) return resp;
+  const errors = Object.entries(resp.errorsBySub);
+  const passing = errors.filter(([, msg]) => !isDeadEndMessage(msg)).map(([sub]) => sub);
+  if (passing.length === 0) return resp;
+  return {
+    ...resp,
+    errorsBySub: Object.fromEntries(errors.filter(([, msg]) => isDeadEndMessage(msg))),
+    deferredSubs: [...(resp.deferredSubs || []), ...passing],
+  };
+}
+
 function hasBackgroundBudget(): boolean {
   const left = useViewerStore.getState().rateLimitRemaining;
   return left === null || left > RATE_BUDGET_FLOOR;
 }
 
+/** How many answers with nothing in them are taken before sampling gives up. */
+const MAX_FAILED_WAVES = 3;
+/** How often Reddit may refuse for asking too much before the rest is left for "Sample all". */
+const MAX_REFUSED_WAVES = 12;
+const REFUSED_PAUSE_MS = 15_000;
+/** Reddit counts requests in windows of ten minutes. */
+const LONGEST_PAUSE_MS = 10 * 60_000;
+const SAMPLING_WORKERS = 3;
+const SAMPLING_BATCH = 24;
+/** A batch is handed over after this long; what is still on its way is picked up by the next one. */
+const SAMPLING_DEADLINE_MS = 700;
+/** Answers that come in within this time are put into the feed together: ordering it is the costly part. */
+const SAMPLING_APPLY_MS = 500;
+
 /**
- * Loads ALL remaining pending sources solo (`limit=100`) into the persistent catalog by default
- * across every sort mode so users never have to manually click "Sample more" repeatedly.
- * - Uses 3 concurrent waves of 20 solo sources each for maximum safe throughput.
+ * Loads ALL remaining pending sources solo into the persistent catalog by default across every sort
+ * mode so users never have to manually click "Sample more" repeatedly.
+ * - A slow community never holds up the others: its batch is handed over without it.
  * - Soft-paces only when remaining budget dips under 100, and pauses cleanly at <= 35 until reset.
- * - Never aborts the full sweep on a single failing/empty batch — records failed subs and continues.
+ * - What fails for a passing reason is asked for once more before it counts as unavailable.
+ * - "Too many requests" is never held against a community: it waits and is asked for again.
  */
 async function continueFeed(
   plan: FeedPlan,
   isCurrent: () => boolean,
   stale?: Set<string>,
-  opts: { ignoreStopFlag?: boolean } = {},
+  opts: { ignoreStopFlag?: boolean; refresh?: boolean } = {},
 ) {
   if (plan.mode === 'subs') {
+    const { getState, setState } = useViewerStore;
     const claimed = new Set<string>();
-    const batchSize = 20;
-    let consecutiveFailures = 0;
+    const askedAgain = new Set<string>();
+    let failedWaves = 0;
+    let refusedWaves = 0;
+    let pausedUntil = 0;
+    const goesOn = () => isCurrent() && (opts.ignoreStopFlag || !getState().samplingAllStopped);
+    const nextBatch = () => getState().pendingSubs.filter((s) => !claimed.has(s)).slice(0, SAMPLING_BATCH);
 
-    if (useViewerStore.getState().pendingSubs.length > 0 && isCurrent()) {
-      useViewerStore.setState({ samplingAll: true });
-    }
+    if (getState().pendingSubs.length > 0 && isCurrent()) setState({ samplingAll: true });
+
+    let inbox: Array<{ resp: PostsApiResponse; asked: string[] }> = [];
+    let applyTimer: number | null = null;
+    const applyInbox = () => {
+      if (applyTimer !== null) window.clearTimeout(applyTimer);
+      applyTimer = null;
+      const batch = inbox;
+      inbox = [];
+      if (batch.length === 0 || !isCurrent()) return;
+      const asked = batch.flatMap((b) => b.asked);
+      applyListing(plan, joinListings(batch.map((b) => b.resp)), { asked, stale, isBackgroundWave: true });
+      asked.forEach((s) => claimed.delete(s));
+    };
+
+    /** Marks communities as unavailable, or leaves them waiting when this was their first failure. */
+    const settleFailed = (subs: string[], messageOf: (sub: string) => string) => {
+      const lost: Record<string, string> = {};
+      for (const sub of subs) {
+        const message = messageOf(sub);
+        if (isDeadEndMessage(message) || askedAgain.has(sub)) lost[sub] = message;
+        askedAgain.add(sub);
+      }
+      if (Object.keys(lost).length === 0) return;
+      setState((cur) => ({
+        errorsBySub: { ...cur.errorsBySub, ...lost },
+        pendingSubs: cur.pendingSubs.filter((s) => !(s in lost)),
+      }));
+    };
+
+    /** All workers wait together. False when sampling was stopped meanwhile. */
+    const pause = async (ms: number): Promise<boolean> => {
+      pausedUntil = Math.max(pausedUntil, Date.now() + ms);
+      setState({ backgroundSamplingPausedUntil: pausedUntil });
+      const stillCurrent = await sleepAbortable(pausedUntil - Date.now(), goesOn);
+      if (stillCurrent && Date.now() >= pausedUntil && getState().backgroundSamplingPausedUntil !== null) {
+        setState({ backgroundSamplingPausedUntil: null, rateLimitRemaining: null, rateLimitResetAt: null });
+      }
+      return stillCurrent;
+    };
+
+    /** Known at once, not only when the answer is put into the feed: the other workers go by it. */
+    const noteAllowance = (resp: PostsApiResponse) => {
+      if (typeof resp.rateLimitRemaining !== 'number') return;
+      setState({
+        rateLimitRemaining: resp.rateLimitRemaining,
+        ...(typeof resp.rateLimitResetAt === 'number' ? { rateLimitResetAt: resp.rateLimitResetAt } : {}),
+      });
+    };
 
     const work = async () => {
-      while (isCurrent()) {
-        const st = useViewerStore.getState();
-        if (!opts.ignoreStopFlag && st.samplingAllStopped) return;
-
-        const batch = st.pendingSubs
-          .filter((s) => !claimed.has(s))
-          .slice(0, batchSize);
-        if (batch.length === 0) return;
+      while (goesOn()) {
+        if (pausedUntil > Date.now() && !(await pause(0))) return;
+        const st = getState();
+        const size = Math.min(SAMPLING_BATCH, nextBatch().length);
+        if (size === 0) return;
 
         // Budget pacing: pause until rate-limit reset rather than giving up permanently
         if (st.rateLimitRemaining !== null && st.rateLimitRemaining <= RATE_BUDGET_FLOOR) {
           const resetAt = st.rateLimitResetAt;
           const waitMs =
             resetAt && resetAt > Date.now()
-              ? Math.min(90_000, Math.max(4_000, resetAt - Date.now() + 1500))
+              ? Math.min(LONGEST_PAUSE_MS, Math.max(4_000, resetAt - Date.now() + 1500))
               : 25_000;
-          useViewerStore.setState({ backgroundSamplingPausedUntil: Date.now() + waitMs });
-          const stillCurrent = await sleepAbortable(
-            waitMs,
-            () => isCurrent() && (opts.ignoreStopFlag || !useViewerStore.getState().samplingAllStopped),
-          );
-          if (!stillCurrent) {
-            useViewerStore.setState({ backgroundSamplingPausedUntil: null });
-            return;
-          }
-          useViewerStore.setState({
-            backgroundSamplingPausedUntil: null,
-            rateLimitRemaining: null,
-            rateLimitResetAt: null,
-          });
+          if (!(await pause(waitMs))) return;
           continue;
         }
 
@@ -2340,71 +2453,71 @@ async function continueFeed(
             ? Math.max(1, (st.rateLimitResetAt - Date.now()) / 1000)
             : 60;
           const allowedReqPerSec = Math.max(0.5, (st.rateLimitRemaining - RATE_BUDGET_FLOOR) / secToReset);
-          const pacingDelayMs = Math.min(1500, Math.max(150, Math.round((batch.length / allowedReqPerSec) * 120)));
-          const ok = await sleepAbortable(
-            pacingDelayMs,
-            () => isCurrent() && (opts.ignoreStopFlag || !useViewerStore.getState().samplingAllStopped),
-          );
-          if (!ok) return;
+          const pacingDelayMs = Math.min(1500, Math.max(150, Math.round((size / allowedReqPerSec) * 120)));
+          if (!(await sleepAbortable(pacingDelayMs, goesOn))) return;
         }
 
-        // Re-check pendingSubs after any pacing sleep
-        const freshBatch = useViewerStore
-          .getState()
-          .pendingSubs.filter((s) => !claimed.has(s))
-          .slice(0, batchSize);
-        if (freshBatch.length === 0) return;
+        // Read again: others may have taken some during a pause
+        const batch = nextBatch();
+        if (batch.length === 0) return;
+        batch.forEach((s) => claimed.add(s));
+        const release = (subs: string[]) => subs.forEach((s) => claimed.delete(s));
 
-        freshBatch.forEach((s) => claimed.add(s));
         try {
-          const resp = await requestFeed(plan, freshBatch, { limit: 100 });
+          const resp = (await requestFeed(plan, batch, {
+            limit: plan.limit,
+            refresh: opts.refresh,
+            softDeadlineMs: SAMPLING_DEADLINE_MS,
+          })) as PostsApiResponse;
           if (!isCurrent()) return;
-          if (resp.source !== 'seed') {
-            consecutiveFailures = 0;
-            applyListing(plan, resp, { asked: freshBatch, stale, isBackgroundWave: true });
-          } else {
-            // Do not abandon the remaining subs when one small batch fails upstream;
-            // mark this batch as errored & settled so Retry Failed can re-attempt them later.
-            consecutiveFailures += 1;
-            const errMap = 'errorsBySub' in resp ? resp.errorsBySub : {};
-            useViewerStore.setState((cur) => {
-              const settled = new Set(freshBatch.map(normalizeSubKey));
-              const nextErrors = { ...cur.errorsBySub };
-              for (const s of settled) {
-                nextErrors[s] = errMap[s] || 'Temporary fetch error';
-              }
-              return {
-                errorsBySub: nextErrors,
-                pendingSubs: cur.pendingSubs.filter((s) => !settled.has(s)),
-              };
-            });
-            if (consecutiveFailures >= 3) return;
+          noteAllowance(resp);
+          if (batch.some((s) => isRateLimitMessage(resp.errorsBySub?.[s] || ''))) {
+            // Nobody was let through. Their turn comes again after the pause.
+            release(batch);
+            refusedWaves += 1;
+            if (refusedWaves > MAX_REFUSED_WAVES) return;
+            if ((resp.rateLimitRemaining ?? 0) > RATE_BUDGET_FLOOR && !(await pause(REFUSED_PAUSE_MS))) return;
+            continue;
+          }
+          if (resp.source === 'seed') {
+            failedWaves += 1;
+            settleFailed(batch, (s) => resp.errorsBySub?.[s] || 'Temporary fetch error');
+            release(batch);
+            if (failedWaves >= MAX_FAILED_WAVES) return;
+            await sleepAbortable(800 * failedWaves, goesOn);
+            continue;
+          }
+          failedWaves = 0;
+          refusedWaves = 0;
+          const failed = Object.keys(resp.errorsBySub).filter((s) => !(s in resp.postsBySub));
+          const late = new Set([...(resp.deferredSubs || []), ...failed]);
+          const errorsBySub = { ...resp.errorsBySub };
+          for (const s of failed) delete errorsBySub[s];
+          settleFailed(failed, (s) => resp.errorsBySub[s]);
+          release([...late]);
+          const asked = batch.filter((s) => !late.has(s));
+          if (asked.length > 0) {
+            // These stay claimed until they are in the feed
+            inbox.push({ resp: { ...resp, errorsBySub, deferredSubs: [] }, asked });
+            applyTimer ??= window.setTimeout(applyInbox, SAMPLING_APPLY_MS);
           }
         } catch (err) {
           if (!isCurrent()) return;
-          consecutiveFailures += 1;
-          const msg = err instanceof Error ? err.message : 'Network error';
-          useViewerStore.setState((cur) => {
-            const settled = new Set(freshBatch.map(normalizeSubKey));
-            const nextErrors = { ...cur.errorsBySub };
-            for (const s of settled) nextErrors[s] = msg;
-            return {
-              errorsBySub: nextErrors,
-              pendingSubs: cur.pendingSubs.filter((s) => !settled.has(s)),
-            };
-          });
-          if (consecutiveFailures >= 3) return;
-        } finally {
-          freshBatch.forEach((s) => claimed.delete(s));
+          failedWaves += 1;
+          settleFailed(batch, () => (err instanceof Error ? err.message : 'Network error'));
+          release(batch);
+          if (failedWaves >= MAX_FAILED_WAVES) return;
+          await sleepAbortable(800 * failedWaves, goesOn);
         }
       }
     };
 
     try {
-      await Promise.all([work(), work(), work()]);
+      await Promise.all(Array.from({ length: SAMPLING_WORKERS }, work));
     } finally {
+      applyInbox();
       if (isCurrent()) {
-        useViewerStore.setState({
+        setState({
           samplingAll: false,
           backgroundSamplingPausedUntil: null,
         });
@@ -2447,26 +2560,62 @@ function searchFindsMatches(st: ViewerStoreState): boolean {
   return buildFilterSupplementQuery(filterCriteriaOf(st)) !== null;
 }
 
+const DEEPEN_AT_ONCE = 16;
+/** Communities read further for one more page of the feed. */
+const MOST_DEEPENED = 64;
+
+let lastScrollAt = 0;
+if (typeof document !== 'undefined') {
+  document.addEventListener('scroll', () => (lastScrollAt = Date.now()), { capture: true, passive: true });
+}
+
+/** Waits for a short rest in the scrolling, unless somebody is waiting for the posts. */
+async function scrollRest(): Promise<void> {
+  const until = Date.now() + 4000;
+  while (Date.now() < until && Date.now() - lastScrollAt < 160 && !useViewerStore.getState().loadingMore) {
+    await new Promise((r) => window.setTimeout(r, 60));
+  }
+}
+
 function deepenFeed(
   plan: FeedPlan,
   isCurrent: () => boolean,
   want: number,
   evenIfSearching = false,
+  inBackground = false,
 ): Promise<void> {
   if (!evenIfSearching && searchFindsMatches(useViewerStore.getState())) return Promise.resolve();
   if (deepening && deepening.key === plan.key && deepening.want >= want) return deepening.promise;
   const previous = deepening?.key === plan.key ? deepening.promise : Promise.resolve();
   const promise = previous.then(async () => {
-    for (let round = 0; round < 4 && isCurrent() && hasBackgroundBudget(); round += 1) {
+    let asked = 0;
+    for (let round = 0; round < 4 && asked < MOST_DEEPENED && isCurrent() && hasBackgroundBudget(); round += 1) {
       const st = useViewerStore.getState();
-      const keys = subsBelowDepth(st, want).slice(0, 16);
+      // Putting a big feed in order takes a tenth of a second, which is felt while scrolling. So its
+      // communities are read side by side and go into the feed once, rather than a few at a time.
+      const keys = subsBelowDepth(st, want).slice(0, MOST_DEEPENED - asked);
       if (keys.length === 0) return;
+      asked += keys.length;
       try {
-        const cursors = pickKeys(st.cursorsBySub, keys);
-        const resp =
-          plan.mode === 'home'
-            ? await requestFeed(plan, [], { after: st.homeAfterCursor })
-            : await requestFeed(plan, plan.mode === 'combined' ? plan.subs : keys, { cursors, limit: 100 });
+        let resp: PostsApiResponse | HomeApiResponse;
+        if (plan.mode === 'home') {
+          resp = await requestFeed(plan, [], { after: st.homeAfterCursor });
+        } else if (plan.mode === 'combined') {
+          resp = await requestFeed(plan, plan.subs, { cursors: pickKeys(st.cursorsBySub, keys), limit: 100 });
+        } else {
+          const groups: string[][] = [];
+          for (let i = 0; i < keys.length; i += DEEPEN_AT_ONCE) groups.push(keys.slice(i, i + DEEPEN_AT_ONCE));
+          const settled = await Promise.allSettled(
+            groups.map((g) => requestFeed(plan, g, { cursors: pickKeys(st.cursorsBySub, g), limit: 100 })),
+          );
+          const answers = settled.map((s) => (s.status === 'fulfilled' && s.value.source !== 'seed' ? (s.value as PostsApiResponse) : null));
+          const good = answers.filter((a) => a !== null);
+          if (good.length === 0) return;
+          // What failed keeps its place in line for the next round
+          keys.splice(0, keys.length, ...groups.filter((_, i) => answers[i] !== null).flat());
+          resp = joinListings(good);
+        }
+        if (inBackground) await scrollRest();
         if (!isCurrent() || resp.source === 'seed') return;
         applyListing(plan, resp, { asked: keys, isBackgroundWave: true });
       } catch {
@@ -2516,6 +2665,15 @@ const store = create<ViewerStoreState>((set, get) => ({
     failed: false,
     showNsfw: false,
     otherCapitals: 0,
+    places: [],
+    comments: [],
+    commentsVisible: 30,
+    commentsLoading: false,
+    commentsLoadingMore: false,
+    commentsMore: false,
+    commentsRead: 0,
+    commentsFailed: false,
+    otherSpellings: [],
     previousSection: 'feed',
     hasSearched: false,
   },
@@ -2985,6 +3143,8 @@ const store = create<ViewerStoreState>((set, get) => ({
       sort: entry.sort,
       timeWindow: entry.timeWindow,
       exact: entry.exact,
+      strict: entry.strict,
+      places: entry.places || [],
     });
   },
 
@@ -3032,9 +3192,9 @@ const store = create<ViewerStoreState>((set, get) => ({
     const timeWindow: TimeWindow = opts.timeWindow ?? st.searchView.timeWindow ?? 'all';
     const activeTab: SearchResultTab = opts.tab ?? st.searchView.activeTab ?? 'posts';
     const previousSection = st.section === 'search' ? st.searchView.previousSection : st.section;
-    if (opts.exact !== undefined && opts.exact !== st.settings.searchExact) {
-      st.updateSettings({ searchExact: opts.exact });
-    }
+    const matching = { exact: st.settings.searchExact, strict: st.settings.searchStrict };
+    if (opts.strict !== undefined) st.updateSettings({ searchExact: Boolean(opts.exact), searchStrict: opts.strict });
+    else if (opts.exact !== undefined) st.updateSettings(withExact(matching, opts.exact));
 
     st.addSearchHistory({
       query: rawTerm,
@@ -3063,6 +3223,7 @@ const store = create<ViewerStoreState>((set, get) => ({
         sort,
         timeWindow,
         activeTab,
+        places: opts.places ?? state.searchView.places,
         loading: true,
         loadingMore: false,
         after: null,
@@ -3090,7 +3251,7 @@ const store = create<ViewerStoreState>((set, get) => ({
     set((state) => ({ searchView: { ...state.searchView, loadingMore: true } }));
     try {
       const res = await apiClient.searchSubreddits(
-        sv.query.replace(/^\/?r\//i, ''),
+        plainWords(parseSearch(sv.query), 'subreddit').replace(/^\/?r\//i, ''),
         true,
         sv.subredditsAfter,
         100,
@@ -3102,7 +3263,9 @@ const store = create<ViewerStoreState>((set, get) => ({
             ...state.searchView,
             subreddits: [
               ...state.searchView.subreddits,
-              ...(res.subreddits || []).filter((s) => !seen.has(s.name.toLowerCase())),
+              ...orderCommunities(res.subreddits || [], parseSearch(sv.query), onlyAsTyped({ exact: state.settings.searchExact, strict: state.settings.searchStrict })).filter(
+                (s) => !seen.has(s.name.toLowerCase()),
+              ),
             ],
             subredditsAfter: res.after || null,
             loadingMore: false,
@@ -3121,7 +3284,7 @@ const store = create<ViewerStoreState>((set, get) => ({
     set((state) => ({ searchView: { ...state.searchView, loadingMore: true } }));
     try {
       const res = await apiClient.searchUsers(
-        sv.query.replace(/^\/?u\//i, ''),
+        plainWords(parseSearch(sv.query), 'author').replace(/^\/?u\//i, ''),
         true,
         sv.usersAfter,
         100,
@@ -3145,10 +3308,15 @@ const store = create<ViewerStoreState>((set, get) => ({
     }
   },
 
-  setSearchTab: (tab) =>
+  setSearchTab: (tab) => {
     set((state) => ({
       searchView: { ...state.searchView, activeTab: tab },
-    })),
+    }));
+    // Comments take many requests, so they are only looked for when somebody wants to see them
+    if (tab === 'comments') void searchEngine.startComments();
+  },
+  setSearchPlaces: (places) => set((state) => ({ searchView: { ...state.searchView, places } })),
+  loadMoreSearchComments: () => searchEngine.moreComments(),
 
   setSearchMediaFilter: (filter) =>
     set((state) => ({
@@ -3670,7 +3838,7 @@ const store = create<ViewerStoreState>((set, get) => ({
     const isCurrent = () => reqId === feedRequestSeq;
     set({ feedRefreshing: true });
     try {
-      const resp = await requestFeed(plan, batch, { limit: 100 });
+      const resp = await requestFeed(plan, batch, { limit: plan.limit });
       if (!isCurrent()) return;
       if (resp.source !== 'seed') {
         applyListing(plan, resp, { asked: batch, isBackgroundWave: true });
@@ -3683,7 +3851,10 @@ const store = create<ViewerStoreState>((set, get) => ({
         set((cur) => {
           const settled = new Set(batch.map(normalizeSubKey));
           const nextErrors = { ...cur.errorsBySub };
-          for (const s of settled) nextErrors[s] = errMap[s] || 'Temporary fetch error';
+          for (const s of settled) {
+            if (isRateLimitMessage(errMap[s] || '')) settled.delete(s);
+            else nextErrors[s] = errMap[s] || 'Temporary fetch error';
+          }
           return {
             errorsBySub: nextErrors,
             pendingSubs: cur.pendingSubs.filter((s) => !settled.has(s)),
@@ -3705,7 +3876,7 @@ const store = create<ViewerStoreState>((set, get) => ({
 
     // Also queue any transiently failed subs (excluding permanent 403/404 dead ends)
     const retryable = Object.entries(st.errorsBySub)
-      .filter(([, msg]) => !/\b(403|404|forbidden|not found|banned|private)\b/i.test(msg))
+      .filter(([, msg]) => !isDeadEndMessage(msg))
       .map(([sub]) => normalizeSubKey(sub))
       .filter((s) => plan.subs.includes(s));
 
@@ -3750,10 +3921,8 @@ const store = create<ViewerStoreState>((set, get) => ({
     const st = get();
     const plan = planFeed(st);
     if (!plan || plan.mode !== 'subs') return;
-    const failed = Object.keys(st.errorsBySub)
-      .map(normalizeSubKey)
-      .filter((s) => plan.subs.includes(s));
-    if (failed.length === 0) return;
+    const failed = coverageOf(plan.subs, st, plan.sort, plan.t).missing.map((m) => m.sub);
+    if (failed.length === 0 || st.samplingAll) return;
 
     set((cur) => {
       const nextErrors = { ...cur.errorsBySub };
@@ -3766,7 +3935,14 @@ const store = create<ViewerStoreState>((set, get) => ({
     });
     const reqId = feedRequestSeq;
     const isCurrent = () => reqId === feedRequestSeq;
-    await continueFeed(plan, isCurrent);
+    await continueFeed(plan, isCurrent, undefined, { refresh: true });
+    if (!isCurrent()) return;
+    const left = coverageOf(plan.subs, get(), plan.sort, plan.t).missing.length;
+    const found = failed.length - left;
+    get().pushToast({
+      message: found > 0 ? `Found posts in ${found} more ${found === 1 ? 'community' : 'communities'}.` : 'Checked again: nothing new there.',
+      tone: found > 0 ? 'success' : 'info',
+    });
   },
 
   applyPendingNewCommunities: () => {
@@ -4653,10 +4829,10 @@ const store = create<ViewerStoreState>((set, get) => ({
     if (!shown) show(emptySnapshot(), { loadingFeed: true, pendingScrollAnchor: null });
     else set(refresh ? { loadingFeed: true } : { feedRefreshing: true });
 
-    // 3. Cold start: fetch 12 solo sources in parallel, render at 8 arrivals or 1.5s
+    // 3. Cold start: the first wave in parallel, shown as soon as a few have answered
     const firstAnswer = requestFeed(plan, coldWaveSubs, {
       refresh: refresh || shown,
-      limit: 100,
+      limit: plan.limit,
       minArrivals: plan.mode === 'subs' ? Math.min(FIRST_WAVE_MIN_ARRIVALS, coldWaveSubs.length) : undefined,
       softDeadlineMs: plan.mode === 'subs' ? SOFT_DEADLINE_MS : undefined,
     }).then(
@@ -4696,7 +4872,7 @@ const store = create<ViewerStoreState>((set, get) => ({
     const stale = new Set(shown && refresh ? Object.keys(get().postsBySub) : []);
     // NEVER auto-reset the feed order on cache expiry or scroll-at-top!
     // Only an explicit `refresh === true` replaces the append-only FeedSession.
-    applyListing(plan, resp, {
+    applyListing(plan, askAgainLater(resp), {
       asked: coldWaveSubs,
       stale,
       fresh: true,
@@ -4718,7 +4894,7 @@ const store = create<ViewerStoreState>((set, get) => ({
     prefetching.add(plan.key);
     try {
       const resp = await requestFeed(plan, plan.firstWave, {
-        limit: 100,
+        limit: plan.limit,
         minArrivals: plan.mode === 'subs' ? Math.min(FIRST_WAVE_MIN_ARRIVALS, plan.firstWave.length) : undefined,
         softDeadlineMs: SOFT_DEADLINE_MS,
       });
@@ -4774,7 +4950,7 @@ const store = create<ViewerStoreState>((set, get) => ({
       };
     });
     scheduleDurableLedgerSave();
-    void deepenFeed(plan, isCurrent, get().visibleCount + DEPTH_MARGIN);
+    void deepenFeed(plan, isCurrent, get().visibleCount + DEPTH_MARGIN, false, true);
   },
 
   extendReel: async () => {
@@ -6214,7 +6390,14 @@ const store = create<ViewerStoreState>((set, get) => ({
     }
   },
 
-  openComments: (post) => {
+  activeCommentFocus: null,
+  openFoundComment: async (c) => {
+    let post: RedditPost | null = get().entities[c.postFullName] || null;
+    if (!post) post = (await apiClient.fetchPostByPermalink(c.postPermalink).catch(() => null))?.post || null;
+    if (post) get().openComments(post, c.id);
+    else get().pushToast({ message: 'Could not open this discussion right now.', tone: 'error' });
+  },
+  openComments: (post, commentId) => {
     if (post.origin) {
       get().openReel([post], 0, `u/${post.author}`);
       return;
@@ -6231,10 +6414,10 @@ const store = create<ViewerStoreState>((set, get) => ({
       scheduleLongHistorySave();
     }
     if (!get().activeCommentsPost) pushBrowserHistoryEntry();
-    set({ activeCommentsPost: post, activeProfileUser: null });
+    set({ activeCommentsPost: post, activeCommentFocus: commentId || null, activeProfileUser: null });
   },
 
-  closeComments: () => set({ activeCommentsPost: null, activeCommentsFullscreen: false }),
+  closeComments: () => set({ activeCommentsPost: null, activeCommentFocus: null, activeCommentsFullscreen: false }),
   setActiveCommentsFullscreen: (full) => set({ activeCommentsFullscreen: full }),
 
   openUserProfile: (username) => {

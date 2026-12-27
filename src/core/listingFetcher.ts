@@ -64,7 +64,7 @@ const RESERVED_REQUESTS = 20;
 /** Cache 403/404 dead-end subs/users for 24 hours so they don't burn rate budget. */
 const DEAD_END_TTL_MS = 24 * 60 * 60_000;
 
-/** Runs at most `size` tasks at once, in the order they were added. */
+/** Runs at most `size` tasks at once, in the order they were added. Urgent ones go first. */
 export function createLimiter(size: number) {
   let active = 0;
   const waiting: Array<() => void> = [];
@@ -72,8 +72,10 @@ export function createLimiter(size: number) {
     active -= 1;
     waiting.shift()?.();
   };
-  return async <T>(task: () => Promise<T>): Promise<T> => {
-    if (active >= size) await new Promise<void>((resolve) => waiting.push(resolve));
+  return async <T>(task: () => Promise<T>, urgent = false): Promise<T> => {
+    if (active >= size) {
+      await new Promise<void>((resolve) => (urgent ? waiting.unshift(resolve) : waiting.push(resolve)));
+    }
     active += 1;
     try {
       return await task();
@@ -166,11 +168,31 @@ export function planListingGroups(
   return groups;
 }
 
+/** Banned, private or gone: asking again will not help. */
+export const isDeadEndMessage = (msg: string) => /\b(403|404|forbidden|not found|banned|private)\b/i.test(msg);
+
+/** Too many requests for now. Says nothing about the community, so it has to be asked again later. */
+export const isRateLimitMessage = (msg: string) => /\b429\b|too many requests/i.test(msg);
+
 function isDeadEndError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
   if (status === 403 || status === 404) return true;
-  const msg = err instanceof Error ? err.message : '';
-  return /\b(403|404|forbidden|not found|banned|private)\b/i.test(msg);
+  return isDeadEndMessage(err instanceof Error ? err.message : '');
+}
+
+/** Joins answers that came in together, so the feed is put in order once instead of for each. */
+export function joinListings(answers: PostsApiResponse[]): PostsApiResponse {
+  const last = answers[answers.length - 1];
+  if (answers.length === 1) return last;
+  return {
+    ...last,
+    postsBySub: Object.assign({}, ...answers.map((a) => a.postsBySub)),
+    cursorsBySub: Object.assign({}, ...answers.map((a) => a.cursorsBySub)),
+    errorsBySub: Object.assign({}, ...answers.map((a) => a.errorsBySub)),
+    exhaustedSubs: answers.flatMap((a) => a.exhaustedSubs),
+    soloSubs: answers.flatMap((a) => a.soloSubs || []),
+    deferredSubs: answers.flatMap((a) => a.deferredSubs || []),
+  };
 }
 
 export function createListingFetcher(deps: ListingFetcherDeps) {
@@ -180,7 +202,7 @@ export function createListingFetcher(deps: ListingFetcherDeps) {
   const fetchEndpoint = (
     endpoint: string,
     key: string,
-    params: { sort: SortMode; t: TimeWindow; limit: number; refresh?: boolean; isSolo: boolean },
+    params: { sort: SortMode; t: TimeWindow; limit: number; refresh?: boolean; isSolo: boolean; minArrivals?: number },
   ): Promise<CachedListing & { authMode: AuthMode | null }> => {
     if (!params.refresh) {
       const cached = deps.cache.get(key);
@@ -225,7 +247,8 @@ export function createListingFetcher(deps: ListingFetcherDeps) {
         }
         throw err;
       }
-    }).finally(() => {
+      // A feed being opened does not wait behind the sampling of the one before
+    }, Boolean(params.minArrivals)).finally(() => {
       if (inflight.get(key)?.promise === promise) inflight.delete(key);
     });
     inflight.set(key, { limit: params.limit, promise });
@@ -418,6 +441,13 @@ export function createListingFetcher(deps: ListingFetcherDeps) {
     closed = true;
 
     const deferredSubs = Array.from(pending).flatMap((job) => job.keys);
+    if (succeeded && !params.combined) {
+      for (const [key, message] of Object.entries(errorsBySub)) {
+        if (!isRateLimitMessage(message)) continue;
+        delete errorsBySub[key];
+        deferredSubs.push(key);
+      }
+    }
     if (chunkPages.length > 0) {
       const longest = Math.max(...chunkPages.map((p) => p?.length || 0));
       for (let i = 0; i < longest; i += 1) {

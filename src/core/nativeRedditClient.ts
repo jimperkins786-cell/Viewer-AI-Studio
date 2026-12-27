@@ -7,6 +7,7 @@ import {
 } from './mediaResolver';
 import { extractAuthCodeRobust } from './mediaAccelerator';
 import { normalizeSubKey } from './ranking';
+import { readCommentList, type CommentListAnswer, type CommentListAsk } from './commentSearch';
 import { createListingFetcher, type CachedListing } from './listingFetcher';
 import { mergePrefsPayloads } from './prefsSync';
 import {
@@ -785,6 +786,9 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
     }
   };
 
+  const fetchCommentList = (ask: CommentListAsk): Promise<CommentListAnswer> =>
+    readCommentList(ask, async (path) => (await redditRequest<any>(path)).data);
+
   const fetchMoreComments = async (
     linkFullName: string,
     childrenIds: string[],
@@ -1363,6 +1367,7 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
     searchPosts,
     fetchUserProfile,
     fetchUserPosts,
+    fetchCommentList,
     fetchPostByPermalink,
     fetchPostsById,
     vote,

@@ -24,6 +24,7 @@ import {
   parseCommentTree,
 } from '../src/core/mediaResolver';
 import { normalizeSubKey } from '../src/core/ranking';
+import { readCommentList, type CommentListAnswer, type CommentListAsk } from '../src/core/commentSearch';
 import { createListingFetcher, type CachedListing } from '../src/core/listingFetcher';
 import {
   mergeActivityStats,
@@ -158,7 +159,7 @@ let appTokenInflight: Promise<string | null> | null = null;
 const DEVICE_ID = crypto.randomBytes(12).toString('hex');
 
 // Dynamic rate limit tracking (Reddit OAuth gives ~1000 requests per 10-min window)
-const MAX_REQUESTS_PER_MINUTE = 600;
+const MAX_REQUESTS_PER_MINUTE = 900;
 const DEFAULT_WINDOW_BUDGET = 600;
 let rateLimitRemaining = DEFAULT_WINDOW_BUDGET;
 let rateLimitResetAt = Date.now() + 60_000;
@@ -205,7 +206,7 @@ function recordRateLimit(headers?: Headers): void {
 
 /**
  * Reddit allows ~1000 requests per 10-minute window and reports the real remainder in headers.
- * Keep a generous runaway-loop cap (600/min) without artificially choking normal multi-sub sweeps.
+ * Keep a generous runaway-loop cap (900/min) without artificially choking normal multi-sub sweeps.
  */
 export function getRemainingRateBudget(): number {
   const now = Date.now();
@@ -981,14 +982,14 @@ export async function fetchNativeHomeFeed(params: {
 }
 
 export const fetchMultiSubPosts = createListingFetcher({
-  requestJson: (path) => fetchImpatiently<any>(path, 3500),
+  requestJson: (path) => fetchImpatiently<any>(path, 3000),
   parsePost: (raw, intraSubIndex) => normalizeRedditPost(raw, { intraSubIndex }),
   cache: postsCache,
   ttlMs: getListingTtlMs,
   budget: getRemainingRateBudget,
   resetAt: getRateLimitResetAt,
   seedPosts: SEED_POSTS_BY_SUB,
-  concurrency: 24,
+  concurrency: 48,
 });
 
 export async function fetchPostComments(
@@ -1241,6 +1242,10 @@ export async function fetchSubFlairs(sub: string): Promise<FlairOption[]> {
 function fetchImpatiently<T>(pathUrl: string, patienceMs = 4500, options?: RedditRequestOptions): Promise<{ data: T; authMode: 'oauth' | 'anonymous' }> {
   const ask = () => redditFetchJson<T>(pathUrl, options);
   return getRemainingRateBudget() < 60 ? ask() : askTwice(ask, patienceMs);
+}
+
+export function fetchCommentList(ask: CommentListAsk): Promise<CommentListAnswer> {
+  return readCommentList(ask, async (path) => (await fetchImpatiently<any>(path)).data);
 }
 
 export async function searchPosts(params: {

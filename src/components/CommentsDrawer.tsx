@@ -60,6 +60,7 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
     openReel,
     activeCommentsFullscreen,
     setActiveCommentsFullscreen,
+    activeCommentFocus,
     pushToast,
   } = useViewerStore();
 
@@ -114,6 +115,59 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
       active = false;
     };
   }, [post.permalink, sort, reloadNonce]);
+
+  // Opened from a found comment: go to it, and fetch it when it is too deep to have come along
+  const focusedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeCommentFocus || loading || focusedRef.current === activeCommentFocus) return;
+    const id = activeCommentFocus;
+    let active = true;
+    let letGo = () => {};
+    const go = () => {
+      const el = scrollContainerRef.current?.querySelector<HTMLElement>(`[data-comment-id="${CSS.escape(id)}"]`);
+      if (!el) return false;
+      focusedRef.current = id;
+      // With its replies a comment can be taller than the screen, so its own top is what counts
+      el.style.scrollMarginTop = '120px';
+      el.scrollIntoView({ block: 'start' });
+      // Pictures that load above push it away: hold on to it until the reader moves
+      const box = scrollContainerRef.current;
+      if (box) {
+        const sizes = new ResizeObserver(() => el.scrollIntoView({ block: 'start' }));
+        for (const child of Array.from(box.children)) sizes.observe(child);
+        const moves = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
+        const timer = window.setTimeout(() => letGo(), 5000);
+        letGo = () => {
+          sizes.disconnect();
+          window.clearTimeout(timer);
+          moves.forEach((m) => box.removeEventListener(m, letGo));
+        };
+        moves.forEach((m) => box.addEventListener(m, letGo, { passive: true }));
+      }
+      // Its name and text, without the replies
+      for (const part of Array.from(el.children).slice(0, 2)) {
+        part.animate?.([{ backgroundColor: 'var(--accent-soft)' }, { backgroundColor: 'transparent' }], { duration: 3500, easing: 'ease-in' });
+      }
+      return true;
+    };
+    const frame = window.requestAnimationFrame(() => {
+      if (go()) return;
+      focusedRef.current = id;
+      apiClient
+        .fetchComments(`${post.permalink.replace(/\/+$/, '')}/${id}/`, sort)
+        .then((res) => {
+          if (!active || res.comments.length === 0) return;
+          setComments((prev) => [...res.comments, ...prev.filter((c) => c.id !== res.comments[0].id)]);
+          window.requestAnimationFrame(go);
+        })
+        .catch(() => {});
+    });
+    return () => {
+      active = false;
+      letGo();
+      window.cancelAnimationFrame(frame);
+    };
+  }, [activeCommentFocus, loading, post.permalink, sort]);
 
   const handleVoteComment = async (node: CommentNode, dir: 1 | -1) => {
     const nextLikes: 1 | 0 | -1 = node.likes === dir ? 0 : dir;
@@ -328,6 +382,7 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
     return (
       <div
         key={node.fullName}
+        data-comment-id={node.id}
         data-top-comment={node.depth === 0 ? 'true' : undefined}
         data-op-comment={node.isSubmitter ? 'true' : undefined}
         className={node.depth > 0 ? 'mt-3 pl-3.5 border-l' : 'py-3.5 border-b'}

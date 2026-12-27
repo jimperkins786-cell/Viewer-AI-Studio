@@ -42,9 +42,14 @@ export function depthCutoff(
   return rankOf.get(filteredIds[want - 1]) ?? Number.POSITIVE_INFINITY;
 }
 
-/** Posts to ask for per sub: as many as Reddit gives when few subs share the feed. */
+/**
+ * Posts to ask for per sub: as many as Reddit gives when few subs share the feed. In a big feed only the
+ * best few of each are ever near the top, and a sub's typical score is judged from its first 25 posts, so
+ * 30 (a few may be pinned) give the same order as 100 in a third of the time. Subs that turn out to be
+ * needed further down are read on by themselves.
+ */
 export function firstPageSize(subCount: number): number {
   if (subCount <= 12) return 100;
   if (subCount <= 30) return 60;
-  return 40;
+  return 30;
 }

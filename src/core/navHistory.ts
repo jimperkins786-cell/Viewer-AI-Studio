@@ -1,7 +1,7 @@
 import type { AppSection, RedditPost } from './types';
 
 export type NavSearchScope = 'reddit' | 'subreddit' | 'feed';
-export type NavSearchResultTab = 'posts' | 'communities' | 'users';
+export type NavSearchResultTab = 'posts' | 'comments' | 'communities' | 'users';
 
 export type NavEntry =
   | {

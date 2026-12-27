@@ -398,7 +398,7 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
     // 2. Reddit searches using content tags (NOT clickbait title words) + creator listings
     const asks: SearchAsk[] = [];
     const rating = hide ? ' nsfw:no' : profile.over18 ? ' nsfw:yes' : ' nsfw:no';
-    for (const q of plan.redditQueries.slice(0, 2)) {
+    for (const q of [...plan.redditQueries.slice(0, 2), ...plan.redditSpellings]) {
       asks.push({
         q: `${q}${rating}`,
         sort: run.options.popularity === 'popular' ? 'top' : run.round === 1 ? 'relevance' : 'top',
@@ -821,7 +821,10 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
         : current === 'must'
           ? 'avoid'
           : current === 'avoid'
-            ? 'neutral'
+            ? // A tag of the post counts a little by itself; one the user added has to say so
+              get().suggest.seedTags.includes(tag)
+              ? 'neutral'
+              : 'like'
             : 'must';
     if (next === 'neutral') delete curRules[tag];
     else curRules[tag] = next;
@@ -829,7 +832,7 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
   };
 
   const resetOptions = () => {
-    updateOptions({ ...DEFAULT_SUGGEST_OPTIONS, tagRules: {} });
+    updateOptions({ ...DEFAULT_SUGGEST_OPTIONS, tagRules: {}, fuzzyByTag: {} });
   };
 
   const steer = (post: RedditPost, direction: 'more' | 'less') => {

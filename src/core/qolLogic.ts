@@ -221,6 +221,19 @@ export function getPostMediaFingerprint(post: RedditPost): string | null {
  * 2) Cross-session already-viewed media URLs (optional)
  * 3) Same-author spam/crosspost floods (same author posting identical normalized title across multiple subs)
  */
+const titleFingerprints = new Map<string, string>();
+
+/** Every title of the feed is looked at each time it is filtered, so the result is kept. */
+function titleFingerprintOf(title: string): string {
+  let fp = titleFingerprints.get(title);
+  if (fp === undefined) {
+    if (titleFingerprints.size > 60_000) titleFingerprints.clear();
+    fp = normalizeTitleFingerprint(title);
+    titleFingerprints.set(title, fp);
+  }
+  return fp;
+}
+
 export function applyHygieneFilters<T extends RedditPost>(
   posts: T[],
   options: {
@@ -252,7 +265,7 @@ export function applyHygieneFilters<T extends RedditPost>(
     }
 
     if (options.reduceSpamFloods && authorLower && authorLower !== '[deleted]') {
-      const titleFp = normalizeTitleFingerprint(post.title);
+      const titleFp = titleFingerprintOf(post.title);
       if (titleFp.length >= 12) {
         const key = `${authorLower}::${titleFp}`;
         if (seenAuthorTitle.has(key)) {

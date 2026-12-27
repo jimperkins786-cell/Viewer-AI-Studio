@@ -1,8 +1,11 @@
+import { containsLoosely, nearestWord, squash } from './fuzzy';
+import { spellings, stem } from './smartSearch';
 import type { RedditPost } from './types';
 import { factsOfVideo, hasSound, videoLength } from './videoFacts';
 
 export type SuggestPresetId = 'balanced' | 'same-act' | 'same-creator' | 'same-mood' | 'surprise';
-export type TagRuleState = 'must' | 'avoid';
+/** `like` pulls results towards a tag without demanding it. */
+export type TagRuleState = 'must' | 'avoid' | 'like';
 export type SameAnyDiff = 'same' | 'any' | 'different';
 export type CastOption = 'any' | 'same' | 'different' | 'solo' | 'couple' | 'group';
 export type StyleOption = 'any' | 'same' | 'different' | 'amateur' | 'professional';
@@ -15,6 +18,9 @@ export type PopularityOption = 'any' | 'popular' | 'hidden-gems';
 export interface SuggestOptions {
   preset: SuggestPresetId;
   tagRules: Record<string, TagRuleState>;
+  /** Other spellings of tags count too, unless said otherwise for a tag. On when missing. */
+  fuzzyTags?: boolean;
+  fuzzyByTag?: Record<string, boolean>;
   creator: SameAnyDiff;
   cast: CastOption;
   style: StyleOption;
@@ -89,6 +95,8 @@ export interface SearchPlan {
   redgifsNiches: string[];
   redgifsCreator?: string;
   redditQueries: string[];
+  /** The user's own tags in every spelling: omniman OR "omni man". */
+  redditSpellings: string[];
   redditSubs: string[];
   redditCreators: string[];
   redgifsOrder: 'trending' | 'top' | 'new' | 'best';
@@ -97,6 +105,8 @@ export interface SearchPlan {
 export const DEFAULT_SUGGEST_OPTIONS: SuggestOptions = {
   preset: 'balanced',
   tagRules: {},
+  fuzzyTags: true,
+  fuzzyByTag: {},
   creator: 'any',
   cast: 'any',
   style: 'any',
@@ -181,6 +191,8 @@ export function applyPreset(current: SuggestOptions, preset: SuggestPresetId): S
   return {
     ...DEFAULT_SUGGEST_OPTIONS,
     tagRules: current.tagRules,
+    fuzzyTags: current.fuzzyTags,
+    fuzzyByTag: current.fuzzyByTag,
     ...PRESET_OPTIONS[preset],
     preset,
   };
@@ -253,6 +265,7 @@ const TITLE_STOPWORDS = new Set([
   'come', 'going', 'been', 'being', 'does', 'dont', 'cant', 'wont', 'still', 'always',
   'never', 'ever', 'ready', 'please', 'hope', 'enjoy', 'watching', 'watch', 'look', 'looking',
   'feel', 'feeling', 'good', 'great', 'nice', 'wait', 'until', 'about', 'after', 'before',
+  'not', 'but', 'are', 'was', 'were', 'has', 'had', 'his', 'her', 'she', 'him', 'who', 'why', 'how', 'can', 'all', 'any', 'our', 'out', 'off', 'too', 'than', 'then',
 ]);
 
 const CAST_TAGS: Record<'solo' | 'couple' | 'group', Set<string>> = {
@@ -282,6 +295,26 @@ export function normalizeTag(raw: string): string {
     .replace(/[^a-z0-9\s+-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function isTagFuzzy(options: Pick<SuggestOptions, 'fuzzyTags' | 'fuzzyByTag'>, tag: string): boolean {
+  return options.fuzzyByTag?.[normalizeTag(tag)] ?? options.fuzzyTags !== false;
+}
+
+/** One key for all spellings and forms: "Omni-Man", "omni_man" and "omnimans" are the same tag. */
+const tagKey = (tag: string) => squash(stem(squash(tag)));
+
+/** Whether a tag is among the tags of a post or in its text. */
+export function hasTag(tag: string, tags: Set<string>, text: string, fuzzy: boolean): boolean {
+  if (tags.has(tag)) return true;
+  if (!fuzzy) return ` ${text} `.includes(` ${tag} `);
+  const key = tagKey(tag);
+  // A short tag is part of too many other words: "art" is not in "party"
+  if (squash(tag).length < 5) {
+    if (` ${text} `.includes(` ${tag} `) || text.split(/[\s+-]+/).some((w) => w && tagKey(w) === key)) return true;
+  } else if (containsLoosely(text, tag)) return true;
+  for (const t of tags) if (tagKey(t) === key || nearestWord(t, tag)) return true;
+  return nearestWord(text, tag) !== null;
 }
 
 export function tagRarityWeight(tag: string): number {
@@ -646,13 +679,14 @@ function matchesHardConstraints(
   ]);
   const candText = normalizeTag(`${cand.title} ${cand.subreddit} ${cand.flairText || ''}`);
 
-  // Tag tri-state rules: must-have & avoid
+  // Must-have & avoid; tags that are only nice to have count in the score
   for (const [rawTag, rule] of Object.entries(options.tagRules)) {
     const tag = normalizeTag(rawTag);
     if (!tag) continue;
-    const hasTag = candTagSet.has(tag) || candText.includes(tag);
-    if (rule === 'avoid' && hasTag) return false;
-    if (rule === 'must' && !hasTag) return false;
+    if (rule === 'like') continue;
+    const found = hasTag(tag, candTagSet, candText, isTagFuzzy(options, tag));
+    if (rule === 'avoid' && found) return false;
+    if (rule === 'must' && !found) return false;
   }
 
   // Creator constraint
@@ -713,6 +747,25 @@ function matchesHardConstraints(
   return true;
 }
 
+const LIKED_TAG_PULL = 3.4;
+
+const seedKeys = new WeakMap<ContentProfile, Map<string, string>>();
+function seedKeysOf(seed: ContentProfile): Map<string, string> {
+  let keys = seedKeys.get(seed);
+  if (!keys) {
+    keys = new Map(Object.keys(seed.tagWeights).filter((t) => seed.tagWeights[t]).map((t) => [tagKey(t), t]));
+    seedKeys.set(seed, keys);
+  }
+  return keys;
+}
+
+/** A tag in all its spellings as one question, or null when there is only one or it is not safe to ask. */
+function allSpellings(tag: string): string | null {
+  const ways = tag.includes(' ') ? [`"${tag}"`, squash(tag)] : spellings(tag);
+  if (ways.length < 2 || isUnsafeText(tag) || ways.some((w) => isUnsafeText(w.replace(/"/g, '')))) return null;
+  return `(${ways.join(' OR ')})`;
+}
+
 export function scoreCandidate(
   cand: RedditPost,
   seed: ContentProfile,
@@ -737,6 +790,31 @@ export function scoreCandidate(
       sharedTags.push(tag);
       const rarity = tagRarityWeight(tag);
       contentScore += sw * rarity * (1.8 - explore * 0.55);
+    }
+  }
+
+  // Tags the user would like to see pull harder than any single tag of the seed
+  const likedTags = Object.keys(options.tagRules).filter((t) => options.tagRules[t] === 'like').map(normalizeTag).filter(Boolean);
+  const seedTagSet = new Set(Object.keys(seed.tagWeights));
+  const loose = options.fuzzyTags !== false || Object.values(options.fuzzyByTag || {}).some(Boolean);
+  if (likedTags.length > 0 || loose) {
+    const own = new Set([...candProfile.tags, ...candProfile.niches, ...candProfile.subreddits]);
+    const text = normalizeTag(`${cand.title} ${cand.subreddit} ${cand.flairText || ''}`);
+    for (const tag of likedTags) {
+      if (!hasTag(tag, own, text, isTagFuzzy(options, tag))) continue;
+      contentScore += LIKED_TAG_PULL;
+      if (!sharedTags.includes(tag)) sharedTags.unshift(tag);
+    }
+    // A tag of the seed in another spelling counts almost as much as the same one
+    if (loose) {
+      const keys = seedKeysOf(seed);
+      for (const tag of candProfile.tags) {
+        if (seedTagSet.has(tag)) continue;
+        const same = keys.get(tagKey(tag));
+        if (!same || sharedTags.includes(same) || !isTagFuzzy(options, same)) continue;
+        sharedTags.push(same);
+        contentScore += seed.tagWeights[same] * tagRarityWeight(same) * (1.8 - explore * 0.55) * 0.9;
+      }
     }
   }
 
@@ -939,6 +1017,11 @@ export function buildSearchPlan(
       .filter(([, rule]) => rule === 'must')
       .map(([t]) => normalizeTag(t)),
   );
+  const likedTags = sanitizeSearchTerms(
+    Object.entries(options.tagRules)
+      .filter(([, rule]) => rule === 'like')
+      .map(([t]) => normalizeTag(t)),
+  );
   const avoidSet = new Set(
     Object.entries(options.tagRules)
       .filter(([, rule]) => rule === 'avoid')
@@ -952,7 +1035,9 @@ export function buildSearchPlan(
       .sort((a, b) => (seed.tagWeights[b] || 0) - (seed.tagWeights[a] || 0)),
   );
 
-  const primaryTags = Array.from(new Set([...mustTags, ...rankedSeedTags])).slice(0, 6);
+  // Next to each tag that would be nice comes one of the seed, so the first questions ask for both together
+  const mixed = likedTags.flatMap((t, i) => [t, rankedSeedTags[i]]).filter(Boolean);
+  const primaryTags = Array.from(new Set([...mustTags, ...mixed, ...rankedSeedTags])).slice(0, 6);
 
   // Build 2-tag & 1-tag RedGIFs tag queries (two tags on RedGIFs intersect tightly!)
   const redgifsTags: string[][] = [];
@@ -998,6 +1083,12 @@ export function buildSearchPlan(
     redditQueries.push(`${primaryTags[1]} ${primaryTags[2]}`);
   }
 
+  const redditSpellings = [...mustTags, ...likedTags]
+    .filter((t) => isTagFuzzy(options, t))
+    .map(allSpellings)
+    .filter((q): q is string => q !== null)
+    .slice(0, 2);
+
   const redditSubs = Array.from(
     new Set(
       [
@@ -1024,6 +1115,7 @@ export function buildSearchPlan(
     redgifsNiches,
     redgifsCreator,
     redditQueries: redditQueries.slice(0, 3),
+    redditSpellings,
     redditSubs,
     redditCreators,
     redgifsOrder,

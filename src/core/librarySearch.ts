@@ -1,3 +1,4 @@
+import { containsLoosely } from './fuzzy';
 import { parseSearch, similarWords, stem, type ParsedSearch } from './smartSearch';
 import type { RedditPost, SavedFolder, UserTagEntry } from './types';
 
@@ -21,7 +22,7 @@ export function createLibrarySearch(query: string, folders: SavedFolder[], tags:
     if (p.excluded.some((x) => lower.includes(x.toLowerCase()))) return false;
     if (!p.phrases.every((x) => text.includes(x))) return false;
     // Typing "arch" should already find "architecture", so a part of a word is enough
-    const rest = words.filter((w) => !lower.includes(w.lower));
+    const rest = words.filter((w) => !containsLoosely(text, w.lower));
     if (rest.length === 0) return true;
     const stems = new Set((lower.match(WORD) || []).map(stem));
     return rest.every((w) => stems.has(w.stem) || w.also.some((x) => stems.has(x)));

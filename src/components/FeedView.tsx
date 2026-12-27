@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../core/apiClient';
 import { useViewerStore, type ReelContext } from '../store/viewerStore';
+import { coverageOf } from '../core/coverage';
 import { normalizeSubKey } from '../core/ranking';
 import { formatNavEntryLabel } from '../core/navHistory';
 import { buildFilterSupplementQuery } from '../core/postFilter';
@@ -100,7 +101,6 @@ export function FeedView() {
     getRankedFeedPosts,
     getActiveSubreddits,
     postsBySub,
-    exhaustedSubs,
     errorsBySub,
     pendingSubs,
     pendingNewCommunitiesCount,
@@ -130,6 +130,7 @@ export function FeedView() {
     reverseOrder,
     exitReverseScroll,
     sortMode,
+    timeWindow,
     algorithm,
     resetAlgorithmOrder,
     pushToast,
@@ -396,30 +397,13 @@ export function FeedView() {
     [activeSubreddit, activeFeedId, feeds, account.subscribedSubs],
   );
 
-  const { sampledSubsCount, emptySubsCount, failedSubsCount, checkedSubsCount } = useMemo(() => {
-    const activeSet = new Set(activeFeedSubs.map(normalizeSubKey).filter(Boolean));
-    const pendingSet = new Set(pendingSubs.map(normalizeSubKey));
-    let withPosts = 0;
-    let empty = 0;
-    let failed = 0;
-    for (const sub of activeSet) {
-      const count = postsBySub[sub]?.length || 0;
-      if (count > 0) {
-        withPosts += 1;
-      } else if (!pendingSet.has(sub)) {
-        if (errorsBySub[sub]) failed += 1;
-        else if (sub in postsBySub || exhaustedSubs.has(sub)) empty += 1;
-      }
-    }
-    const checked = Math.max(0, activeSet.size - pendingSubs.filter((s) => activeSet.has(normalizeSubKey(s))).length);
-    return {
-      sampledSubsCount: withPosts,
-      emptySubsCount: empty,
-      failedSubsCount: failed,
-      checkedSubsCount: checked,
-    };
-  }, [activeFeedSubs, postsBySub, pendingSubs, errorsBySub, exhaustedSubs]);
-  const totalSubsCount = activeFeedSubs.length;
+  const coverage = useMemo(
+    () => coverageOf(activeFeedSubs, { postsBySub, pendingSubs, errorsBySub }, sortMode, timeWindow),
+    [activeFeedSubs, postsBySub, pendingSubs, errorsBySub, sortMode, timeWindow],
+  );
+  const totalSubsCount = coverage.total;
+  const sampling = samplingAll && pendingSubs.length > 0;
+  const [missingOpen, setMissingOpen] = useState(false);
   const isRateLimitPaused =
     backgroundSamplingPausedUntil !== null && backgroundSamplingPausedUntil > Date.now();
 
@@ -884,12 +868,25 @@ export function FeedView() {
               <strong style={{ color: 'var(--text-primary)' }}>{ALGORITHM_META[algorithm].label}</strong>
               {totalSubsCount > 1 && (
                 <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  {samplingAll && pendingSubs.length > 0
-                    ? `Sampling ${checkedSubsCount} / ${totalSubsCount} communities…`
-                    : `${sampledSubsCount} of ${totalSubsCount} communities`}
-                  {!samplingAll && emptySubsCount > 0 ? ` · ${emptySubsCount} empty` : ''}
-                  {!samplingAll && failedSubsCount > 0 ? ` · ${failedSubsCount} unavailable` : ''}
+                  {sampling
+                    ? `Sampling ${coverage.checked} / ${totalSubsCount} communities…`
+                    : coverage.checked === totalSubsCount
+                      ? `All ${totalSubsCount} communities checked`
+                      : `${coverage.checked} of ${totalSubsCount} communities checked`}
                 </span>
+              )}
+              {totalSubsCount > 1 && !sampling && coverage.missing.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="feed-missing-toggle"
+                  aria-expanded={missingOpen}
+                  onClick={() => setMissingOpen((v) => !v)}
+                  className="text-[11px] flex items-center gap-0.5 underline-offset-2 hover:underline"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <span>{coverage.missing.length} without posts</span>
+                  <ChevronDown className={`w-3 h-3 transition-transform ${missingOpen ? 'rotate-180' : ''}`} />
+                </button>
               )}
               {(algorithm === 'round-robin' || algorithm === 'random') && (
                 <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -898,7 +895,9 @@ export function FeedView() {
               )}
               {isRateLimitPaused && (
                 <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  · pausing briefly for Reddit rate limit
+                  {backgroundSamplingPausedUntil! - Date.now() > 60_000
+                    ? `· Reddit's limit reached, goes on by itself at ${new Date(backgroundSamplingPausedUntil!).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                    : `· Reddit's limit reached, goes on by itself in a moment`}
                 </span>
               )}
             </div>
@@ -909,6 +908,7 @@ export function FeedView() {
                   type="button"
                   data-testid="apply-new-communities-btn"
                   onClick={() => applyPendingNewCommunities()}
+                  title="New communities already take their place further down. This puts the whole feed in order again, from the top."
                   className="px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1"
                   style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
                 >
@@ -920,7 +920,7 @@ export function FeedView() {
                 </button>
               )}
 
-              {samplingAll && pendingSubs.length > 0 ? (
+              {sampling ? (
                 <button
                   type="button"
                   data-testid="feed-stop-sampling-btn"
@@ -959,7 +959,7 @@ export function FeedView() {
                 )
               )}
 
-              {!samplingAll && failedSubsCount > 0 && (
+              {!sampling && missingOpen && coverage.missing.length > 0 && (
                 <button
                   type="button"
                   data-testid="feed-retry-failed-btn"
@@ -968,7 +968,7 @@ export function FeedView() {
                   style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
                 >
                   <RefreshCw className="w-3 h-3" />
-                  <span>Retry {failedSubsCount}</span>
+                  <span>Check again</span>
                 </button>
               )}
 
@@ -989,6 +989,41 @@ export function FeedView() {
                   </button>
                 )}
             </div>
+
+            {sampling && (
+              <div
+                role="progressbar"
+                aria-label="Communities sampled"
+                aria-valuemin={0}
+                aria-valuemax={totalSubsCount}
+                aria-valuenow={coverage.checked}
+                className="basis-full h-0.5 rounded-full overflow-hidden"
+                style={{ backgroundColor: 'var(--border-subtle)' }}
+              >
+                <div
+                  className="h-full w-full origin-left transition-transform duration-500 ease-out motion-reduce:transition-none"
+                  style={{ backgroundColor: 'var(--accent)', transform: `scaleX(${coverage.checked / Math.max(1, totalSubsCount)})` }}
+                />
+              </div>
+            )}
+
+            {!sampling && missingOpen && coverage.missing.length > 0 && (
+              <ul data-testid="feed-missing-list" className="basis-full flex flex-wrap gap-x-4 gap-y-1 pt-1 pb-0.5 max-h-40 overflow-y-auto">
+                {coverage.missing.map(({ sub, reason }) => (
+                  <li key={sub} className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    <AppLink
+                      to={subPath(sub)}
+                      onClick={() => void openSubreddit(sub)}
+                      className="font-medium hover:underline"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      r/{sub}
+                    </AppLink>{' '}
+                    {reason}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 

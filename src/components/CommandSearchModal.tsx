@@ -21,7 +21,11 @@ import { formatRelativeAge, normalizeSubKey } from '../core/ranking';
 import { parseScopedSearchInput, type SearchHistoryEntry } from '../core/searchHistory';
 import { isSearchSaved, type SavedSearchInput } from '../core/savedSearches';
 import type { RedditPost, SubredditAbout, TimeWindow, UserSearchResult } from '../core/types';
+import { onlyAsTyped, PLACES, withExact } from '../core/searchOptions';
 import { ExactWordsToggle } from './ExactWordsToggle';
+import { SearchOptionsMenu } from './SearchOptionsMenu';
+import { containsLoosely } from '../core/fuzzy';
+import { orderCommunities, parseSearch } from '../core/smartSearch';
 import { useViewerStore } from '../store/viewerStore';
 import { AppLink } from './AppLink';
 import { postPath, subPath, userPath } from '../core/appLinks';
@@ -41,6 +45,7 @@ export function CommandSearchModal() {
     warmSearch,
     executeFullSearch,
     updateSettings,
+    setSearchPlaces,
     openSubreddit,
     openUserProfile,
     openComments,
@@ -59,8 +64,11 @@ export function CommandSearchModal() {
     activeSubreddit,
   } = useViewerStore();
 
+  const searchPlaces = useViewerStore((s) => s.searchView.places);
   const [mode, setMode] = useState<SearchMode>('reddit');
   const [query, setQuery] = useState('');
+  /** Looking for comments instead of posts, in whatever part of Reddit is chosen. */
+  const [inComments, setInComments] = useState(false);
   const [targetSub, setTargetSub] = useState('');
   const [searchSort, setSearchSort] = useState<SearchSort>('relevance');
   const [timeWindow, setTimeWindow] = useState<TimeWindow>('all');
@@ -91,7 +99,7 @@ export function CommandSearchModal() {
       subOverride?: string;
       sortOverride?: SearchSort;
       timeOverride?: TimeWindow;
-      tabOverride?: 'posts' | 'communities' | 'users';
+      tabOverride?: 'posts' | 'comments' | 'communities' | 'users';
       append?: boolean;
       afterCursor?: string | null;
     }) => {
@@ -124,7 +132,9 @@ export function CommandSearchModal() {
           ? 'communities'
           : effectiveMode === 'users'
             ? 'users'
-            : 'posts');
+            : inComments
+              ? 'comments'
+              : 'posts');
       const scope =
         effectiveMode === 'subreddit'
           ? 'subreddit'
@@ -142,7 +152,7 @@ export function CommandSearchModal() {
         tab: targetTab,
       });
     },
-    [query, mode, targetSub, searchSort, timeWindow, executeFullSearch],
+    [query, mode, inComments, targetSub, searchSort, timeWindow, executeFullSearch],
   );
 
   // The search is on its way before Enter is pressed
@@ -197,6 +207,7 @@ export function CommandSearchModal() {
         }, 20);
       }
     } else if (justOpened) {
+      setInComments(false);
       // Smart default: if currently inside a subreddit, pre-fill it and default to searching inside it
       if (activeSubreddit) {
         const cleanActive = normalizeSubKey(activeSubreddit);
@@ -244,7 +255,7 @@ export function CommandSearchModal() {
             : Promise.resolve({ users: [] }),
         ]).then(([subRes, userRes]) => {
           if (!alive) return;
-          setSubResults(subRes.subreddits || []);
+          setSubResults(orderCommunities(subRes.subreddits || [], parseSearch(clean), onlyAsTyped({ exact: settings.searchExact, strict: settings.searchStrict })));
           setUserResults(userRes.users || []);
           setLoading(false);
         });
@@ -254,7 +265,7 @@ export function CommandSearchModal() {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [commandOpen, mode, query, settings.nsfwMode]);
+  }, [commandOpen, mode, query, settings.nsfwMode, settings.searchExact, settings.searchStrict]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -324,7 +335,7 @@ export function CommandSearchModal() {
       }
       if (qLower) {
         const hay = `${entry.query} ${entry.scopeSub ? `r/${entry.scopeSub}` : ''}`.toLowerCase();
-        return hay.includes(qLower);
+        return containsLoosely(hay, qLower);
       }
       return true;
     });
@@ -397,7 +408,9 @@ export function CommandSearchModal() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
-              mode === 'subreddit'
+              isPostSearchMode && inComments
+                ? `Search comments${mode === 'subreddit' && cleanTargetSub ? ` in r/${cleanTargetSub}` : ''}...`
+                : mode === 'subreddit'
                 ? cleanTargetSub
                   ? `Search posts inside r/${cleanTargetSub}...`
                   : 'Enter search query (choose subreddit below)...'
@@ -427,9 +440,28 @@ export function CommandSearchModal() {
               <X className="w-4 h-4" />
             </button>
           )}
-          {isPostSearchMode && (
-            <ExactWordsToggle onChange={(searchExact) => updateSettings({ searchExact })} />
+          {mode !== 'users' && (
+            <ExactWordsToggle
+              onChange={(exact) =>
+                updateSettings(withExact({ exact: settings.searchExact, strict: settings.searchStrict }, exact))
+              }
+            />
           )}
+          <SearchOptionsMenu
+            input={inputRef}
+            value={query}
+            onValue={setQuery}
+            kind={mode === 'communities' || mode === 'users' ? mode : inComments ? 'comments' : 'posts'}
+            onKind={(kind) => {
+              setInComments(kind === 'comments');
+              if (kind === 'communities' || kind === 'users') setMode(kind);
+              else if (!isPostSearchMode) setMode('reddit');
+            }}
+            onMatching={({ exact, strict, places }) => {
+              updateSettings({ searchExact: exact, searchStrict: strict });
+              setSearchPlaces(places);
+            }}
+          />
           {isPostSearchMode && (
             <button
               type="submit"
@@ -580,6 +612,24 @@ export function CommandSearchModal() {
                   <option value="day">Today</option>
                   <option value="hour">Past Hour</option>
                 </select>
+
+                {(inComments || searchPlaces.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => (inComments ? setInComments(false) : setSearchPlaces([]))}
+                    title={inComments ? 'Search posts instead' : 'Look anywhere in posts'}
+                    data-testid="search-options-chip"
+                    className="px-2 py-1 rounded-md flex items-center gap-1 font-medium whitespace-nowrap"
+                    style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+                  >
+                    <span>
+                      {inComments
+                        ? 'In comments'
+                        : `In ${PLACES.filter((p) => searchPlaces.includes(p.id)).map((p) => p.label.toLowerCase()).join(', ')}`}
+                    </span>
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -740,7 +790,7 @@ export function CommandSearchModal() {
                     </button>
                   </div>
                 )}
-                <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="divide-y divide-[var(--border-subtle)]">
                   {subResults.map((sub) => {
                     const subKey = normalizeSubKey(sub.name);
                     const isJoined = account.subscribedSubs.includes(subKey);
@@ -834,7 +884,7 @@ export function CommandSearchModal() {
                     </button>
                   )}
                 </div>
-                <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="divide-y divide-[var(--border-subtle)]">
                   {userResults.map((u) => (
                     <AppLink
                       key={u.name}

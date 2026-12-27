@@ -1,4 +1,5 @@
 import { flairKey } from './flairs';
+import { containsLoosely } from './fuzzy';
 import { hasSound, videoLength } from './videoFacts';
 import type {
   MediaFilter,
@@ -56,6 +57,13 @@ export interface ParsedKeywordQuery {
   includeGroups: string[][];
   /** Any single excluded term present disqualifies the post */
   excludeTerms: string[];
+  /** Terms that were typed in quotes and are only met by exactly that text. */
+  quoted: Set<string>;
+}
+
+/** Whether a text (in lower case) has a term. Without quotes, "omniman" also finds "Omni-Man". */
+export function hasTerm(haystack: string, term: string, quoted: ReadonlySet<string>): boolean {
+  return quoted.has(term) ? haystack.includes(term) : containsLoosely(haystack, term);
 }
 
 const COMIC_KEYWORD_REGEX =
@@ -65,10 +73,12 @@ const COMIC_KEYWORD_REGEX =
  * Parses flexible user filter input:
  * - "comic, manga" or "comic OR manga" -> matches posts containing "comic" OR "manga"
  * - "dune art" -> matches posts containing BOTH "dune" AND "art"
+ * - "omniman" -> also matches "Omni-Man" and "omni man"; quotes turn that off
  * - '"web comic" -repost' -> matches exact phrase "web comic" and excludes "repost"
  */
 export function parseKeywordQuery(includeRaw: string, excludeRaw = ''): ParsedKeywordQuery {
   const excludeTerms: string[] = [];
+  const quoted = new Set<string>();
 
   const pushExcludes = (raw: string) => {
     const tokens = raw.match(/"[^"]+"|[^\s,]+/g) || [];
@@ -81,7 +91,7 @@ export function parseKeywordQuery(includeRaw: string, excludeRaw = ''): ParsedKe
 
   const normalizedInclude = includeRaw.trim();
   if (!normalizedInclude) {
-    return { includeGroups: [], excludeTerms };
+    return { includeGroups: [], excludeTerms, quoted };
   }
 
   // Split top-level OR groups by comma or standalone "OR" / "|"
@@ -101,6 +111,7 @@ export function parseKeywordQuery(includeRaw: string, excludeRaw = ''): ParsedKe
       } else {
         const inc = tok.replace(/^"|"$/g, '').trim().toLowerCase();
         if (inc) andTerms.push(inc);
+        if (inc && tok.startsWith('"')) quoted.add(inc);
       }
     }
     if (andTerms.length > 0) {
@@ -108,7 +119,7 @@ export function parseKeywordQuery(includeRaw: string, excludeRaw = ''): ParsedKe
     }
   }
 
-  return { includeGroups, excludeTerms };
+  return { includeGroups, excludeTerms, quoted };
 }
 
 /**
@@ -315,7 +326,7 @@ export function matchesPostFilter(post: RedditPost, criteria: PostFilterCriteria
 
   if (parsed.includeGroups.length > 0) {
     const matchedAnyGroup = parsed.includeGroups.some((andTerms) =>
-      andTerms.every((term) => haystack.includes(term)),
+      andTerms.every((term) => hasTerm(haystack, term, parsed.quoted)),
     );
     if (!matchedAnyGroup) return false;
   }

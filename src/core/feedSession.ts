@@ -24,6 +24,7 @@ export interface FeedSession {
 }
 
 export const SESSION_BLOCK_SIZE = 30;
+const SPACING_DECAY = Math.exp(-Math.LN2 / 30);
 
 export function makeSessionKey(
   scope: string,
@@ -136,6 +137,42 @@ export function extendFeedSession(
   };
 }
 
+const positioned = new WeakMap<RankedPost, RankedPost>();
+
+/** The post with its place in the feed. The same object as last time when neither has changed, so its card is not drawn again. */
+function atPosition(post: RankedPost, rankPosition: number): RankedPost {
+  if (post.rankPosition === rankPosition) return post;
+  const known = positioned.get(post);
+  if (known?.rankPosition === rankPosition) return known;
+  const next = { ...post, rankPosition };
+  positioned.set(post, next);
+  return next;
+}
+
+/**
+ * Forgets everything below the first `keep` posts, so that what the user has not seen yet can still be
+ * put in a better order. The kept posts do not move.
+ */
+export function trimFeedSession(
+  session: FeedSession,
+  keep: number,
+  subOf: (postId: string) => string | undefined,
+): FeedSession {
+  if (keep >= session.committed.length) return session;
+  const committed = session.committed.slice(0, Math.max(0, keep));
+  const recentBySub: Record<string, number> = {};
+  const lastPosBySub: Record<string, number> = {};
+  committed.forEach((id, pos) => {
+    // The same fading as in applySoftSpacing
+    for (const k of Object.keys(recentBySub)) recentBySub[k] *= SPACING_DECAY;
+    const sub = normalizeSubKey(subOf(id) || '');
+    if (!sub) return;
+    recentBySub[sub] = (recentBySub[sub] || 0) + 1;
+    lastPosBySub[sub] = pos;
+  });
+  return { ...session, committed, recentBySub, lastPosBySub, updatedAt: Date.now() };
+}
+
 /**
  * Orders a ranked pool strictly respecting the session's append-only committed prefix,
  * followed by any uncommitted tail (so nothing committed ever moves or disappears).
@@ -145,22 +182,24 @@ export function orderByFeedSession(
   rankedPool: readonly RankedPost[],
 ): RankedPost[] {
   if (!session || session.committed.length === 0) return [...rankedPool];
-  const byId = new Map(rankedPool.map((p) => [p.id, p]));
+  const wanted = new Set(session.committed);
+  const byId = new Map<string, RankedPost>();
+  for (const p of rankedPool) if (wanted.has(p.id)) byId.set(p.id, p);
   const ordered: RankedPost[] = [];
   const used = new Set<string>();
 
   for (const id of session.committed) {
     const post = byId.get(id);
     if (post && !used.has(id)) {
-      ordered.push(post);
+      ordered.push(atPosition(post, ordered.length + 1));
       used.add(id);
     }
   }
   for (const post of rankedPool) {
     if (!used.has(post.id)) {
-      ordered.push(post);
+      ordered.push(atPosition(post, ordered.length + 1));
       used.add(post.id);
     }
   }
-  return ordered.map((p, i) => ({ ...p, rankPosition: i + 1 }));
+  return ordered;
 }

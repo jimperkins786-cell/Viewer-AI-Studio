@@ -1,3 +1,5 @@
+import type { SearchDifference } from './searchOptions';
+
 export type ThemeId = 'carbon' | 'amoled' | 'graphite' | 'midnight' | 'paper' | 'sepia';
 export type AccentId = 'ember' | 'cobalt' | 'sage' | 'amber';
 export type LayoutMode =
@@ -298,6 +300,22 @@ export interface CommentNode {
   moreCount?: number;
 }
 
+/** A comment on its own, with what is needed to open its discussion. */
+export interface FoundComment {
+  id: string;
+  fullName: string;
+  author: string;
+  body: string;
+  score: number;
+  createdUtc: number;
+  replies: number;
+  subreddit: string;
+  over18: boolean;
+  postFullName: string;
+  postTitle: string;
+  postPermalink: string;
+}
+
 export interface InboxMessage {
   id: string;
   fullName: string; // t1_ or t4_
@@ -432,6 +450,8 @@ export interface ViewerSettings {
   enableSavedFeeds: boolean;
   /** Search for the words as typed instead of similar ones too. */
   searchExact: boolean;
+  /** Differences that count in a fuzzy search. */
+  searchStrict: SearchDifference[];
   enableWorkspaces: boolean;
   /** Which saved posts get their own copy of the media on this device. */
   keepSaved: KeepSavedMode;
@@ -565,6 +585,7 @@ export const DEFAULT_SETTINGS: ViewerSettings = {
   enableFilterPresets: true,
   enableSavedFeeds: true,
   searchExact: false,
+  searchStrict: [],
   enableWorkspaces: true,
   keepSaved: 'new',
   keepLimitGb: 5,

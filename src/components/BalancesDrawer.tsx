@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { Minus, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
+import { coverageOf } from '../core/coverage';
+import { findNames } from '../core/fuzzy';
 import { useViewerStore } from '../store/viewerStore';
 import { formatScore, normalizeSubKey } from '../core/ranking';
 import { AppLink } from './AppLink';
@@ -22,6 +24,9 @@ export function BalancesDrawer({ onClose, isMobileSheet = false }: BalancesDrawe
     algorithm,
     pendingSubs,
     errorsBySub,
+    postsBySub,
+    sortMode,
+    timeWindow,
     getActiveSubreddits,
     sampleAllCommunities,
     stopSamplingAll,
@@ -34,10 +39,10 @@ export function BalancesDrawer({ onClose, isMobileSheet = false }: BalancesDrawe
   const balances = getBalances();
   const activeSubs = getActiveSubreddits();
   const totalCommunities = activeSubs.length;
-  const failedCount = activeSubs.filter((s) => errorsBySub[normalizeSubKey(s)]).length;
+  const failedCount = coverageOf(activeSubs, { postsBySub, pendingSubs, errorsBySub }, sortMode, timeWindow).missing.length;
 
   const visibleBalances = filterText.trim()
-    ? balances.filter((b) => b.subreddit.toLowerCase().includes(filterText.trim().toLowerCase()))
+    ? findNames(balances, filterText, (b) => b.subreddit)
     : balances;
 
   return (
@@ -121,7 +126,7 @@ export function BalancesDrawer({ onClose, isMobileSheet = false }: BalancesDrawe
             style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
           >
             <RefreshCw className="w-3 h-3" />
-            <span>Retry {failedCount} unavailable</span>
+            <span>Check {failedCount} without posts again</span>
           </button>
         ) : null}
         <div className="relative">

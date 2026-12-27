@@ -423,3 +423,20 @@ test('without balancing, hot and controversial keep the order Reddit listed them
     assert.deepEqual(ranked.map((p) => p.id), ['a1', 'a2', 'b1'], sortMode);
   }
 });
+
+test('30 posts of each community put the top of a big feed in the same order as 100', () => {
+  const all: Record<string, RedditPost[]> = {};
+  const some: Record<string, RedditPost[]> = {};
+  for (let s = 0; s < 120; s += 1) {
+    const size = 20 * 1.09 ** s;
+    all[`s${s}`] = Array.from({ length: 100 }, (_, i) =>
+      makePost({ id: `s${s}p${i}`, subreddit: `s${s}`, score: Math.round((size * (9 + (s % 7))) / (i + 1) ** (0.5 + (s % 5) / 10)) }),
+    );
+    some[`s${s}`] = all[`s${s}`].slice(0, 30);
+  }
+  for (const algorithm of ['median', 'round-robin'] as const) {
+    const top = (posts: Record<string, RedditPost[]>) =>
+      rankEqualizedPosts(posts, { sortMode: 'top', algorithm, weightsBySub: {}, seed: 5, nowSec: 1_700_000_000 }).slice(0, 400).map((p) => p.id);
+    assert.deepEqual(top(some), top(all), algorithm);
+  }
+});

@@ -18,6 +18,8 @@ import {
   UserX,
   X,
 } from 'lucide-react';
+import { containsLoosely } from '../core/fuzzy';
+import { parseSearch } from '../core/smartSearch';
 import { apiClient } from '../core/apiClient';
 import { resolveDefaultSort } from '../core/defaultSorts';
 import { isSearchSaved } from '../core/savedSearches';
@@ -257,15 +259,15 @@ export function UserFeedView() {
       base = base.filter((p) => !sweptReadIds.has(p.id));
     }
     if (activeQuery) {
-      const tokens = activeQuery.toLowerCase().split(/\s+/).filter(Boolean);
+      const { words, phrases, excluded } = parseSearch(activeQuery);
       const exact = settings.searchExact;
+      const asTyped = [...phrases, ...(exact ? words : [])].map(
+        (w) => new RegExp(`(^|[^\\p{L}\\p{N}])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\p{L}\\p{N}]|$)`, 'iu'),
+      );
       base = base.filter((p) => {
-        const hay = `${p.title} ${p.selftext || ''} ${p.subreddit} ${p.flairText || ''} ${p.domain || ''}`.toLowerCase();
-        return tokens.every((tok) => {
-          if (!exact) return hay.includes(tok);
-          const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, 'i').test(hay);
-        });
+        const hay = `${p.title} ${p.selftext || ''} ${p.subreddit} ${p.flairText || ''} ${p.domain || ''}`;
+        if (excluded.some((x) => hay.toLowerCase().includes(x.toLowerCase()))) return false;
+        return asTyped.every((re) => re.test(hay)) && (exact || words.every((w) => containsLoosely(hay, w)));
       });
     }
     return applyReverseAndAnchorOrder(base, { reverseOrder });

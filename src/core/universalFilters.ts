@@ -1,4 +1,4 @@
-import { parseKeywordQuery, type PostFilterCriteria } from './postFilter';
+import { hasTerm, parseKeywordQuery, type PostFilterCriteria } from './postFilter';
 import type { SubredditAbout, UserSearchResult } from './types';
 
 function matchesTextKeywords(haystack: string, includeWords: string, excludeWords: string): boolean {
@@ -7,7 +7,7 @@ function matchesTextKeywords(haystack: string, includeWords: string, excludeWord
   const lower = haystack.toLowerCase();
   if (parsed.excludeTerms.some((term) => lower.includes(term))) return false;
   if (parsed.includeGroups.length > 0) {
-    return parsed.includeGroups.some((andTerms) => andTerms.every((term) => lower.includes(term)));
+    return parsed.includeGroups.some((andTerms) => andTerms.every((term) => hasTerm(lower, term, parsed.quoted)));
   }
   return true;
 }

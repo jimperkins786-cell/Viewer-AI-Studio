@@ -1,7 +1,8 @@
+import type { SearchDifference, SearchPlace } from './searchOptions';
 import type { TimeWindow } from './types';
 
 export type SavedSearchScope = 'reddit' | 'subreddit' | 'feed' | 'user';
-export type SavedSearchTab = 'posts' | 'communities' | 'users';
+export type SavedSearchTab = 'posts' | 'comments' | 'communities' | 'users';
 export type SavedSearchSort = 'relevance' | 'top' | 'new' | 'hot' | 'comments';
 
 export interface SavedSearchEntry {
@@ -14,6 +15,8 @@ export interface SavedSearchEntry {
   sort?: SavedSearchSort;
   timeWindow?: TimeWindow;
   exact?: boolean;
+  strict?: SearchDifference[];
+  places?: SearchPlace[];
   savedAt: number;
 }
 
@@ -38,6 +41,10 @@ export function normalizeSavedSearchInput(input: SavedSearchInput): SavedSearchI
       : 'reddit';
   const targetSub = scope === 'subreddit' ? cleanSub(input.targetSub) : undefined;
   const targetUser = scope === 'user' ? cleanUser(input.targetUser) : undefined;
+  const options = {
+    ...(input.strict?.length ? { strict: [...input.strict] } : {}),
+    ...(input.places?.length ? { places: [...input.places] } : {}),
+  };
   if (scope === 'subreddit' && !targetSub) {
     return {
       query,
@@ -46,6 +53,7 @@ export function normalizeSavedSearchInput(input: SavedSearchInput): SavedSearchI
       sort: input.sort,
       timeWindow: input.timeWindow,
       exact: input.exact,
+      ...options,
     };
   }
   if (scope === 'user' && !targetUser) {
@@ -56,6 +64,7 @@ export function normalizeSavedSearchInput(input: SavedSearchInput): SavedSearchI
       sort: input.sort,
       timeWindow: input.timeWindow,
       exact: input.exact,
+      ...options,
     };
   }
   return {
@@ -67,6 +76,7 @@ export function normalizeSavedSearchInput(input: SavedSearchInput): SavedSearchI
     ...(input.sort ? { sort: input.sort } : {}),
     ...(input.timeWindow ? { timeWindow: input.timeWindow } : {}),
     ...(input.exact !== undefined ? { exact: input.exact } : {}),
+    ...options,
   };
 }
 
@@ -132,6 +142,7 @@ export function formatSavedSearchScopeBadge(entry: SavedSearchEntry): string {
   if (entry.scope === 'subreddit' && entry.targetSub) return `r/${entry.targetSub}`;
   if (entry.scope === 'user' && entry.targetUser) return `u/${entry.targetUser}`;
   if (entry.scope === 'feed') return 'Feed';
+  if (entry.tab === 'comments') return 'Comments';
   if (entry.tab === 'communities') return 'Subs';
   if (entry.tab === 'users') return 'Users';
   return 'Reddit';

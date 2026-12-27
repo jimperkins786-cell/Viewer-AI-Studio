@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_SUGGEST_OPTIONS,
+  isTagFuzzy,
   normalizeTag,
   type SuggestOptions,
   type SuggestPresetId,
@@ -190,6 +191,26 @@ function MoreOptionsGrid({
   );
 }
 
+/** How a tag chip looks and what it says, by what is asked of the tag. */
+const CHIP_LOOKS = {
+  neutral: {
+    sign: '#', name: 'Nice to have', next: 'must have',
+    backgroundColor: 'transparent', borderColor: 'var(--border-strong)', color: 'var(--text-secondary)',
+  },
+  like: {
+    sign: '~', name: 'Nice to have, pulls results towards it', next: 'must have',
+    backgroundColor: 'var(--accent-soft)', borderColor: 'var(--accent)', color: 'var(--accent)',
+  },
+  must: {
+    sign: '+', name: 'Must have', next: 'leave out',
+    backgroundColor: 'rgba(16, 185, 129, 0.16)', borderColor: 'rgba(16, 185, 129, 0.65)', color: '#34D399',
+  },
+  avoid: {
+    sign: '−', name: 'Left out', next: 'nice to have',
+    backgroundColor: 'rgba(244, 63, 94, 0.12)', borderColor: 'rgba(244, 63, 94, 0.6)', color: '#FDA4AF',
+  },
+};
+
 function countNonDefaultOptions(o: SuggestOptions): number {
   let n = 0;
   if (o.creator !== 'any') n += 1;
@@ -233,11 +254,21 @@ export function SuggestControls() {
 
   const { options, seedTags, seedNiches, trail, commonalitySummary, refining } = suggest;
   const customRuleTags = Object.keys(options.tagRules).filter((t) => !seedTags.includes(t));
-  const chipTags = Array.from(new Set([...seedTags, ...customRuleTags])).slice(0, 14);
+  // The user's own tags always show, however many the post has itself
+  const chipTags = Array.from(new Set([...seedTags.slice(0, 14), ...Object.keys(options.tagRules).filter((t) => seedTags.includes(t)), ...customRuleTags]));
+  const allFuzzy = options.fuzzyTags !== false;
+  const setTagFuzzy = (tag: string, on: boolean) => {
+    const next = { ...options.fuzzyByTag };
+    if (on === allFuzzy) delete next[tag];
+    else next[tag] = on;
+    updateSuggestOptions({ fuzzyByTag: next });
+  };
   const activeOptionCount = countNonDefaultOptions(options);
   const isDirty =
     activeOptionCount > 0 ||
     Object.keys(options.tagRules).length > 0 ||
+    !allFuzzy ||
+    Object.keys(options.fuzzyByTag || {}).length > 0 ||
     options.preset !== 'balanced' ||
     Math.abs(options.explore - DEFAULT_SUGGEST_OPTIONS.explore) > 0.04;
 
@@ -245,7 +276,7 @@ export function SuggestControls() {
     e.preventDefault();
     const cleaned = normalizeTag(newTagText);
     if (cleaned) {
-      setSuggestTagRule(cleaned, 'must');
+      setSuggestTagRule(cleaned, 'like');
     }
     setNewTagText('');
     setAddingTag(false);
@@ -325,7 +356,7 @@ export function SuggestControls() {
         })}
       </div>
 
-      {/* Row 2: Tri-state clip tag chips (neutral -> must -> avoid -> neutral) + Add tag */}
+      {/* Row 2: Tag chips (nice to have -> must -> avoid) + Add tag */}
       <div className="flex flex-wrap items-center gap-1.5">
         {seedNiches.slice(0, 3).map((niche) => (
           <span
@@ -343,48 +374,58 @@ export function SuggestControls() {
           </span>
         ))}
         {chipTags.map((tag) => {
-          const rule = options.tagRules[tag] || 'neutral';
+          const rule = options.tagRules[tag];
+          const own = !seedTags.includes(tag);
+          const fuzzy = isTagFuzzy(options, tag);
           const slug = tag.replace(/\s+/g, '-');
+          const look = CHIP_LOOKS[rule || 'neutral'];
           return (
-            <button
+            <span
               key={tag}
-              type="button"
-              data-testid={`suggest-tag-${slug}`}
-              data-state={rule}
-              onClick={() => toggleSuggestTag(tag)}
-              title={
-                rule === 'must'
-                  ? `Must include "${tag}" — tap again to avoid`
-                  : rule === 'avoid'
-                    ? `Avoiding "${tag}" — tap again to clear`
-                    : `Tap once to require "${tag}", twice to avoid`
-              }
-              className={`min-h-[28px] px-2.5 rounded-md border text-[11.5px] font-medium inline-flex items-center gap-1 transition-colors ${
-                rule === 'avoid' ? 'line-through border-dashed' : ''
+              className={`min-h-[28px] rounded-md border text-[11.5px] font-medium inline-flex items-stretch transition-colors ${
+                rule === 'avoid' ? 'border-dashed' : ''
               }`}
-              style={
-                rule === 'must'
-                  ? {
-                      backgroundColor: 'rgba(16, 185, 129, 0.16)',
-                      borderColor: 'rgba(16, 185, 129, 0.65)',
-                      color: '#34D399',
-                    }
-                  : rule === 'avoid'
-                    ? {
-                        backgroundColor: 'rgba(244, 63, 94, 0.12)',
-                        borderColor: 'rgba(244, 63, 94, 0.6)',
-                        color: '#FDA4AF',
-                      }
-                    : {
-                        backgroundColor: 'transparent',
-                        borderColor: 'var(--border-strong)',
-                        color: 'var(--text-secondary)',
-                      }
-              }
+              style={{ backgroundColor: look.backgroundColor, borderColor: look.borderColor, color: look.color }}
             >
-              <span className="font-bold">{rule === 'must' ? '+' : rule === 'avoid' ? '−' : '#'}</span>
-              <span>{tag}</span>
-            </button>
+              <button
+                type="button"
+                data-testid={`suggest-tag-${slug}`}
+                data-state={rule || 'neutral'}
+                onClick={() => toggleSuggestTag(tag)}
+                aria-label={`${tag}: ${look.name}`}
+                title={`${look.name}. Tap for ${look.next}.`}
+                className={`px-2.5 inline-flex items-center gap-1 ${rule === 'avoid' ? 'line-through' : ''}`}
+              >
+                <span className="font-bold">{look.sign}</span>
+                <span>{tag}</span>
+              </button>
+              {rule && (
+                <button
+                  type="button"
+                  data-testid={`suggest-fuzzy-${slug}`}
+                  aria-pressed={fuzzy}
+                  aria-label={`Similar spellings of ${tag}`}
+                  title={fuzzy ? 'Similar spellings count too. Tap for this spelling only.' : 'Only this spelling. Tap to count similar ones too.'}
+                  onClick={() => setTagFuzzy(tag, !fuzzy)}
+                  className="min-w-[26px] px-1.5 border-l inline-flex items-center justify-center text-[13px] font-bold"
+                  style={{ borderColor: look.borderColor, opacity: fuzzy ? 1 : 0.4 }}
+                >
+                  {fuzzy ? '≈' : '='}
+                </button>
+              )}
+              {own && (
+                <button
+                  type="button"
+                  aria-label={`Remove tag ${tag}`}
+                  title="Remove tag"
+                  onClick={() => setSuggestTagRule(tag, 'neutral')}
+                  className="min-w-[26px] px-1.5 border-l inline-flex items-center justify-center"
+                  style={{ borderColor: look.borderColor }}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </span>
           );
         })}
 
@@ -395,7 +436,7 @@ export function SuggestControls() {
               value={newTagText}
               onChange={(e) => setNewTagText(e.target.value)}
               placeholder="Add tag…"
-              aria-label="Add required tag"
+              aria-label="Add tag"
               autoFocus
               className="h-7 w-28 px-2 rounded-md border bg-transparent text-xs outline-none focus:border-[var(--accent)]"
               style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
@@ -432,7 +473,33 @@ export function SuggestControls() {
             <span>Add tag</span>
           </button>
         )}
+        <button
+          type="button"
+          role="switch"
+          aria-checked={allFuzzy}
+          data-testid="suggest-fuzzy-all"
+          onClick={() => updateSuggestOptions({ fuzzyTags: !allFuzzy, fuzzyByTag: {} })}
+          title={
+            allFuzzy
+              ? 'Capitals, dashes, underscores and similar spellings of every tag count. Click for exact spellings.'
+              : 'Only tags spelled exactly like this. Click to count similar spellings of every tag.'
+          }
+          className="min-h-[28px] px-2.5 rounded-full border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors"
+          style={{
+            borderColor: allFuzzy ? 'var(--accent)' : 'var(--border-subtle)',
+            backgroundColor: allFuzzy ? 'var(--accent-soft)' : 'transparent',
+            color: allFuzzy ? 'var(--accent)' : 'var(--text-muted)',
+          }}
+        >
+          <span className="text-[13px] leading-none">≈</span>
+          <span>Fuzzy tags</span>
+        </button>
       </div>
+      {Object.keys(options.tagRules).length > 0 && (
+        <p className="text-[11px]" style={{ color: 'var(--text-muted)' }} data-testid="suggest-tag-legend">
+          Tap a tag to change it: ~ nice to have, + must have, − left out. ≈ also counts similar spellings, = only this one.
+        </p>
+      )}
 
       {/* Row 3: Close <-> Adventurous slider + More options button + Reset */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>

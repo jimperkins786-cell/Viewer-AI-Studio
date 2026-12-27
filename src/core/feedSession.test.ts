@@ -5,6 +5,7 @@ import {
   extendFeedSession,
   makeSessionKey,
   orderByFeedSession,
+  trimFeedSession,
 } from './feedSession';
 import type { RankedPost } from './types';
 
@@ -125,4 +126,21 @@ test('round-robin sessions track deckPos across appended blocks and keys isolate
   assert.equal(s.deckPos, 5);
   s = extendFeedSession(s, pool, { blockSize: 5, algorithm: 'round-robin', sortMode: 'top' }).session;
   assert.equal(s.deckPos, 10);
+});
+
+test('trimming keeps what was seen and its bookkeeping, and lets the rest be ordered again', () => {
+  const pool = Array.from({ length: 40 }, (_, i) => makeRanked(`p${i}`, `s${i % 5}`, 3 - i * 0.05));
+  const subs = new Map(pool.map((p) => [p.id, p.subreddit]));
+  const opts = { algorithm: 'median', sortMode: 'top' } as const;
+  const ten = extendFeedSession(createFeedSession('k'), pool, { ...opts, blockSize: 10 }).session;
+  const thirty = extendFeedSession(ten, pool, { ...opts, blockSize: 20 }).session;
+  const cut = trimFeedSession(thirty, 10, (id) => subs.get(id));
+  assert.deepEqual(cut.committed, ten.committed);
+  assert.deepEqual(cut.lastPosBySub, ten.lastPosBySub);
+  for (const [sub, n] of Object.entries(ten.recentBySub)) assert.ok(Math.abs(cut.recentBySub[sub] - n) < 0.03);
+  const better = makeRanked('late', 'newcomer', 9);
+  const again = extendFeedSession(cut, [better, ...pool], { ...opts, blockSize: 10 }).session;
+  assert.deepEqual(again.committed.slice(0, 10), ten.committed);
+  assert.equal(again.committed[10], 'late');
+  assert.equal(trimFeedSession(ten, 50, () => 'x'), ten);
 });

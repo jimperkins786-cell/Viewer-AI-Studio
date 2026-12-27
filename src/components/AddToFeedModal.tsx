@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, FolderPlus, Layers, Plus, Search, X } from 'lucide-react';
+import { findNames } from '../core/fuzzy';
 import { normalizeSubKey } from '../core/ranking';
 import { useViewerStore } from '../store/viewerStore';
 
@@ -39,9 +40,7 @@ export function AddToFeedModal() {
   const cleanSub = normalizeSubKey(feedPickerSub || '');
 
   const sortedFeeds = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    return feeds
-      .filter((f) => !q || f.name.toLowerCase().includes(q))
+    return findNames(feeds, filter, (f) => f.name)
       .sort((a, b) => {
         const aHas = a.subreddits.some((s) => normalizeSubKey(s) === cleanSub);
         const bHas = b.subreddits.some((s) => normalizeSubKey(s) === cleanSub);

@@ -10,6 +10,7 @@ import {
   Globe,
   Hash,
   Layers,
+  MessageSquare,
   Play,
   Search,
   User,
@@ -42,7 +43,11 @@ import { useReelContinues } from '../hooks/useReelContinues';
 import { useInfiniteAutoload } from '../hooks/useInfiniteAutoload';
 import { usePostFilter, usePublishFilterSource, useVideoFacts } from '../hooks/usePostFilter';
 import type { RankedPost, SubredditAbout, TimeWindow, UserSearchResult } from '../core/types';
+import { onlyAsTyped, PLACES } from '../core/searchOptions';
 import { ExactWordsToggle } from './ExactWordsToggle';
+import { FoundComments } from './FoundComments';
+import { SearchOptionsMenu } from './SearchOptionsMenu';
+import { findNames } from '../core/fuzzy';
 import { ActiveFilterLine } from './FilterPanel';
 import { FlairGroupedSections } from './FlairGroupedSections';
 import { PostCard } from './PostCard';
@@ -64,6 +69,7 @@ export function SearchResultsView() {
     warmSearch,
     loadMoreSearchCommunities,
     loadMoreSearchUsers,
+    loadMoreSearchComments,
     setSearchTab,
     setSearchMediaTypes,
     toggleSearchMediaType,
@@ -91,6 +97,7 @@ export function SearchResultsView() {
   const [previewUsers, setPreviewUsers] = useState<UserSearchResult[]>([]);
   const [previewLoading, setPreviewLoading] = useState(false);
   const searchFormRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setDraftQuery(searchView.query);
@@ -173,13 +180,13 @@ export function SearchResultsView() {
   const localMatchingSubs = useMemo(() => {
     const clean = draftQuery.trim().replace(/^\/?r\//i, '').toLowerCase();
     if (clean.length < 2) return [];
-    return account.subscribedSubs.filter((s) => s.toLowerCase().includes(clean)).slice(0, 5);
+    return findNames(account.subscribedSubs, clean, (s) => s).slice(0, 5);
   }, [draftQuery, account.subscribedSubs]);
 
   const localMatchingUsers = useMemo(() => {
     const clean = draftQuery.trim().replace(/^\/?u\//i, '').toLowerCase();
     if (clean.length < 2) return [];
-    return followedUsers.filter((u) => u.toLowerCase().includes(clean)).slice(0, 5);
+    return findNames(followedUsers, clean, (u) => u).slice(0, 5);
   }, [draftQuery, followedUsers]);
 
   const { criteria: filterCriteria, active: filterActive } = usePostFilter();
@@ -298,6 +305,19 @@ export function SearchResultsView() {
     onLoadMore: loadMoreSearchResults,
   });
 
+  const shownComments = useMemo(
+    () => (hideNsfw ? searchView.comments.filter((c) => !c.over18) : searchView.comments),
+    [searchView.comments, hideNsfw],
+  );
+  const moreComments = shownComments.length > searchView.commentsVisible || searchView.commentsMore;
+  const commentsAutoloadRef = useInfiniteAutoload({
+    enabled: searchView.activeTab === 'comments' && moreComments && shownComments.length > 0,
+    loading: searchView.commentsLoadingMore || searchView.commentsLoading,
+    thresholdPx: 1400,
+    itemCount: Math.min(shownComments.length, searchView.commentsVisible),
+    onLoadMore: loadMoreSearchComments,
+  });
+
   const communitiesAutoloadRef = useInfiniteAutoload({
     enabled:
       searchView.activeTab === 'communities' &&
@@ -329,6 +349,8 @@ export function SearchResultsView() {
       sort: searchView.sort,
       timeWindow: searchView.timeWindow,
       exact: settings.searchExact,
+      strict: settings.searchStrict,
+      places: searchView.places,
     }),
     [
       searchView.query,
@@ -337,7 +359,9 @@ export function SearchResultsView() {
       searchView.activeTab,
       searchView.sort,
       searchView.timeWindow,
+      searchView.places,
       settings.searchExact,
+      settings.searchStrict,
     ],
   );
   const isCurrentSearchSaved = isSearchSaved(settings.savedSearches, currentSaveCandidate);
@@ -417,6 +441,14 @@ export function SearchResultsView() {
       },
     });
   }
+  if (searchView.places.length > 0) {
+    const names = PLACES.filter((p) => searchView.places.includes(p.id)).map((p) => `the ${p.label.toLowerCase()}`);
+    notices.push({
+      text: `Only looking in ${names.join(' and ')}.`,
+      action: 'Look anywhere',
+      onClick: () => void executeFullSearch({ query: searchView.query, places: [] }),
+    });
+  }
   if (searchView.otherCapitals > 0) {
     notices.push({
       text: `${count(searchView.otherCapitals)} left out because of capitals.`,
@@ -424,11 +456,17 @@ export function SearchResultsView() {
       onClick: () =>
         void executeFullSearch({ query: searchView.query.replace(/["“”]/g, ''), exact: true }),
     });
-  } else if (settings.searchExact && hydratedPosts.length < 12 && !searchView.after) {
+  } else if (onlyAsTyped({ exact: settings.searchExact, strict: settings.searchStrict }) && hydratedPosts.length < 12 && !searchView.after) {
     notices.push({
       text: `${hydratedPosts.length === 0 ? 'No posts have' : `Only ${count(hydratedPosts.length)} with`} exactly these words.`,
-      action: 'Include similar words',
+      action: 'Use fuzzy search',
       onClick: () => void executeFullSearch({ query: searchView.query, exact: false }),
+    });
+  } else if (searchView.otherSpellings.length > 0) {
+    notices.push({
+      text: `Also finds ${searchView.otherSpellings.map((s) => `“${s}”`).join(' and ')}.`,
+      action: 'Exact only',
+      onClick: () => void executeFullSearch({ query: searchView.query, exact: true }),
     });
   }
 
@@ -512,6 +550,7 @@ export function SearchResultsView() {
                   </span>
                 )}
                 <input
+                  ref={searchInputRef}
                   type="text"
                   enterKeyHint="search"
                   value={draftQuery}
@@ -551,6 +590,17 @@ export function SearchResultsView() {
                     <X className="w-3.5 h-3.5" />
                   </button>
                 )}
+                <SearchOptionsMenu
+                  input={searchInputRef}
+                  value={draftQuery}
+                  onValue={setDraftQuery}
+                  kind={searchView.activeTab}
+                  onKind={setSearchTab}
+                  onMatching={(next) => {
+                    setInputFocused(false);
+                    void executeFullSearch({ query: draftQuery.trim() || searchView.query, ...next });
+                  }}
+                />
               </div>
               <button
                 type="submit"
@@ -834,7 +884,7 @@ export function SearchResultsView() {
           className="pt-2 border-t flex items-center justify-between gap-2 flex-wrap"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-1" role="tablist" aria-label="Search result categories">
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full" role="tablist" aria-label="Search result categories">
             <button
               type="button"
               role="tab"
@@ -854,6 +904,28 @@ export function SearchResultsView() {
                 {hydratedPosts.length}
                 {searchView.after ? '+' : ''}
               </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={searchView.activeTab === 'comments'}
+              data-testid="search-tab-comments"
+              onClick={() => setSearchTab('comments')}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              style={{
+                backgroundColor: searchView.activeTab === 'comments' ? 'var(--accent)' : 'transparent',
+                color: searchView.activeTab === 'comments' ? 'var(--accent-fg)' : 'var(--text-secondary)',
+              }}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>Comments</span>
+              {shownComments.length > 0 && (
+                <span className="font-mono-tabular opacity-80">
+                  {shownComments.length}
+                  {searchView.commentsMore ? '+' : ''}
+                </span>
+              )}
             </button>
 
             <button
@@ -977,7 +1049,7 @@ export function SearchResultsView() {
       )}
 
       {/* Loading Skeleton */}
-      {searchView.loading ? (
+      {(searchView.activeTab === 'comments' ? searchView.commentsLoading : searchView.loading) ? (
         <div className="space-y-4">
           {[1, 2, 3].map((k) => (
             <div
@@ -1212,6 +1284,49 @@ export function SearchResultsView() {
             />
           </>
         )
+      ) : searchView.activeTab === 'comments' ? (
+        <>
+          <p className="px-1 text-xs" style={{ color: 'var(--text-muted)' }} data-testid="search-comments-note">
+            {searchView.commentsRead > 0
+              ? `Read ${searchView.commentsRead} ${searchView.commentsRead === 1 ? 'discussion' : 'discussions'} that fit your search${searchView.commentsMore ? '. Scroll down to read more.' : '.'}`
+              : 'Newest comments first looked through.'}
+          </p>
+          {shownComments.length === 0 ? (
+            <div
+              className="p-10 rounded-2xl border text-center space-y-3"
+              style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+            >
+              <p className="font-display text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
+                {searchView.commentsFailed ? 'Reddit did not answer' : `No comments found for ${searchView.query} yet`}
+              </p>
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                {searchView.commentsFailed
+                  ? 'Check your internet connection, then try again.'
+                  : 'Reddit has no search for comments, so the discussions that fit best are read. Fewer words or a community to search in help.'}
+              </p>
+              {(searchView.commentsMore || searchView.commentsFailed) && (
+                <button
+                  type="button"
+                  disabled={searchView.commentsLoadingMore}
+                  onClick={() => void loadMoreSearchComments()}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold disabled:opacity-50"
+                  style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+                >
+                  {searchView.commentsLoadingMore ? 'Reading...' : 'Read more discussions'}
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              <FoundComments comments={shownComments.slice(0, searchView.commentsVisible)} query={searchView.query} />
+              {moreComments && (
+                <div ref={commentsAutoloadRef} className="py-4 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                  {searchView.commentsLoadingMore ? 'Reading more discussions...' : ''}
+                </div>
+              )}
+            </>
+          )}
+        </>
       ) : searchView.activeTab === 'communities' ? (
         /* COMMUNITIES TAB — Full Subreddit Directory with universal filtering, 1-click Open, Search Inside, +Feed, Join, & Quick Scroll */
         <>
