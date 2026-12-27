@@ -2,12 +2,12 @@ import { isNativeCapacitor, resolveDirectMediaUrl } from './apiClient';
 import type { RedditPost } from './types';
 
 const extensionOf = (url: string, fallback: string) =>
-  /\.(mp4|png|gif|webp|jpe?g)(?:$|\?)/i.exec(url)?.[1].toLowerCase().replace('jpeg', 'jpg') || fallback;
+  /\.(mp4|webm|png|gif|webp|jpe?g)(?:$|\?)/i.exec(url)?.[1].toLowerCase().replace('jpeg', 'jpg') || fallback;
 
 /** Every file of a post, with the name it gets on disk. */
 export function filesOfPost(post: RedditPost): Array<{ url: string; name: string }> {
-  const base = `${post.origin ? 'redgifs' : post.subreddit}_${post.id}`;
-  if (post.video?.mp4Url) return [{ url: post.video.mp4Url, name: `${base}.mp4` }];
+  const base = `${post.origin || post.subreddit}_${post.id}`;
+  if (post.video?.mp4Url) return [{ url: post.video.mp4Url, name: `${base}.${extensionOf(post.video.mp4Url, 'mp4')}` }];
   if (post.gallery && post.gallery.length > 0) {
     return post.gallery.map((g, i) => {
       const url = g.mp4Url || g.originalUrl || g.url;

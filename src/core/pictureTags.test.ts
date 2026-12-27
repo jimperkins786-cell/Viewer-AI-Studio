@@ -37,7 +37,7 @@ describe('readTags', () => {
   it('never gives a word that the safety list blocks', () => {
     const all = readTags(new Float32Array(5813).map((_, i) => ([CHILD, 1105, 2943, 4020, 4081].includes(i) ? -6 : 4)));
     assert.ok(all.length > 0);
-    assert.equal(all.some(isUnsafeText), false);
+    assert.equal(all.some((t) => isUnsafeText(t)), false);
   });
 });
 

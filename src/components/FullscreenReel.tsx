@@ -29,6 +29,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useViewerStore } from '../store/viewerStore';
+import { postOriginLabel } from '../core/types';
 import { clearCurrentReelView, setCurrentReelView } from '../core/tabClone';
 import { sharePostLink } from '../core/uiScale';
 import { downloadFile } from '../core/downloadMedia';
@@ -777,17 +778,21 @@ export function FullscreenReel() {
                     }}
                     className="font-semibold text-white/90 hover:underline shrink-0"
                   >
-                    {post.origin ? 'RedGIFs' : `r/${post.subreddit}`}
+                    {postOriginLabel(post)}
                   </AppLink>
                   <span aria-hidden="true">·</span>
                   {post.author && post.author !== '[deleted]' ? (
-                    <AppLink
-                      to={userPath(post.author)}
-                      onClick={() => openUserProfile(post.author)}
-                      className="hover:underline text-white/85 truncate"
-                    >
-                      u/{post.author}
-                    </AppLink>
+                    post.origin === 'rule34' ? (
+                      <span className="text-white/85 truncate">{post.author}</span>
+                    ) : (
+                      <AppLink
+                        to={userPath(post.author)}
+                        onClick={() => openUserProfile(post.author)}
+                        className="hover:underline text-white/85 truncate"
+                      >
+                        u/{post.author}
+                      </AppLink>
+                    )
                   ) : (
                     <span className="truncate">u/{post.author}</span>
                   )}
@@ -1329,7 +1334,7 @@ export function FullscreenReel() {
                     }}
                     className="font-semibold text-white/90 hover:underline shrink-0"
                   >
-                    {post.origin ? 'RedGIFs' : `r/${post.subreddit}`}
+                    {postOriginLabel(post)}
                   </AppLink>
                   <span className="text-white/40" aria-hidden="true">·</span>
                   <span className="font-display font-medium text-white/90 truncate">{post.title}</span>

@@ -1,4 +1,6 @@
 import type { RedgifsPage, RedgifsSearchParams } from './redgifsPosts';
+import type { Rule34SearchResult, Rule34TagEntry } from './rule34Posts';
+import type { TaggedSourceStatus } from './taggedSource';
 import type { ResolvedRedgifsMedia } from './mediaAccelerator';
 import type { FlairOption } from './flairs';
 import type {
@@ -487,6 +489,50 @@ export const apiClient = {
       page: 1,
       pages: 1,
       total: 0,
+    }));
+  },
+
+  getRule34Status(): Promise<TaggedSourceStatus> {
+    if (isNativeCapacitor()) {
+      return Promise.resolve({ id: 'rule34', configured: false, keyFilePath: '', backoffSec: 0 });
+    }
+    return jsonFetch<TaggedSourceStatus>('/api/rule34/status').catch(() => ({
+      id: 'rule34',
+      configured: false,
+      keyFilePath: '',
+      backoffSec: 0,
+    }));
+  },
+
+  searchRule34(params: {
+    tags: string[];
+    pid?: number;
+    limit?: number;
+    hideAiMade?: boolean;
+  }): Promise<Rule34SearchResult> {
+    if (isNativeCapacitor()) {
+      return Promise.resolve({ items: [], pid: 0, filteredCount: 0 });
+    }
+    const qs = new URLSearchParams();
+    if (params.tags.length > 0) qs.set('tags', params.tags.join(','));
+    if (params.pid) qs.set('pid', String(params.pid));
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.hideAiMade === false) qs.set('hideAi', '0');
+    return jsonFetch<Rule34SearchResult>(`/api/rule34/search?${qs.toString()}`).catch(() => ({
+      items: [],
+      pid: params.pid || 0,
+      filteredCount: 0,
+      error: 'Rule34 request failed.',
+    }));
+  },
+
+  fetchRule34Tags(names: string[]): Promise<{ tags: Rule34TagEntry[]; error?: string }> {
+    if (isNativeCapacitor() || names.length === 0) {
+      return Promise.resolve({ tags: [] });
+    }
+    const qs = new URLSearchParams({ names: names.slice(0, 20).join(',') });
+    return jsonFetch<{ tags: Rule34TagEntry[]; error?: string }>(`/api/rule34/tags?${qs.toString()}`).catch(() => ({
+      tags: [],
     }));
   },
 

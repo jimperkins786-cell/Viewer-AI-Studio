@@ -28,7 +28,7 @@ import {
   UserX,
   VolumeX,
 } from 'lucide-react';
-import type { LayoutMode, PostSwipeAction, RankedPost, RedditPost } from '../core/types';
+import { postOriginLabel, type LayoutMode, type PostSwipeAction, type RankedPost, type RedditPost } from '../core/types';
 import { formatRelativeAge } from '../core/ranking';
 import { sanitizeExternalUrl } from '../core/mediaResolver';
 import {
@@ -229,7 +229,7 @@ function PostCardInner({
   };
 
   const safeExternalUrl = sanitizeExternalUrl(post.url);
-  const subName = post.origin ? 'RedGIFs' : `r/${post.subreddit}`;
+  const subName = postOriginLabel(post);
   const openSource = () => {
     if (post.origin) window.open(post.url, '_blank', 'noopener');
     else openSubreddit(post.subreddit);
@@ -393,14 +393,20 @@ function PostCardInner({
 
             <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
               By{' '}
-              <AppLink
-                to={userPath(post.author)}
-                onClick={() => openUserProfile(post.author)}
-                className="hover:underline font-medium"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                u/{post.author}
-              </AppLink>
+              {post.origin === 'rule34' ? (
+                <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  {post.author}
+                </span>
+              ) : (
+                <AppLink
+                  to={userPath(post.author)}
+                  onClick={() => openUserProfile(post.author)}
+                  className="hover:underline font-medium"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  u/{post.author}
+                </AppLink>
+              )}
               {post.flairText && settings.showPostFlairs && (
                 <span> · {post.flairText}</span>
               )}
@@ -970,13 +976,17 @@ function PostCardInner({
             >
               {post.saved ? 'Saved' : 'Save'}
             </button>
-            <AppLink
-              to={userPath(post.author)}
-              onClick={() => openUserProfile(post.author)}
-              className="hover:underline truncate"
-            >
-              u/{post.author}
-            </AppLink>
+            {post.origin === 'rule34' ? (
+              <span className="truncate">{post.author}</span>
+            ) : (
+              <AppLink
+                to={userPath(post.author)}
+                onClick={() => openUserProfile(post.author)}
+                className="hover:underline truncate"
+              >
+                u/{post.author}
+              </AppLink>
+            )}
           </div>
         </div>
 
@@ -1234,13 +1244,17 @@ function PostCardInner({
               {subName}
             </AppLink>
             <span aria-hidden="true" className="shrink-0">·</span>
-            <AppLink
-              to={userPath(post.author)}
-              onClick={() => openUserProfile(post.author)}
-              className="hover:underline truncate min-w-0"
-            >
-              u/{post.author}
-            </AppLink>
+            {post.origin === 'rule34' ? (
+              <span className="truncate min-w-0">{post.author}</span>
+            ) : (
+              <AppLink
+                to={userPath(post.author)}
+                onClick={() => openUserProfile(post.author)}
+                className="hover:underline truncate min-w-0"
+              >
+                u/{post.author}
+              </AppLink>
+            )}
             {authorTag && (
               <button
                 type="button"

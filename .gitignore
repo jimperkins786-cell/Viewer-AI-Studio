@@ -12,6 +12,8 @@ coverage/
 .reddit-user-session.json
 .reddit-*.json
 .viewer-*
+rule34-key.json
+*.rule34-key.json
 release/*
 .aistudio/
 android/local.properties

@@ -58,6 +58,7 @@ import {
   warmReddit,
 } from './server/redditService';
 import { catchServerErrors, clearServerErrors, readServerErrors, setServerErrorLog } from './server/errorLogFile';
+import { defaultRule34Service } from './server/rule34Service';
 import {
   DEFAULT_WINDOWS_KEPT_DIR,
   KeptError,
@@ -1063,6 +1064,42 @@ app.get('/api/redgifs/search', async (req, res) => {
   const type = typeRaw === 'g' || typeRaw === 'i' ? typeRaw : undefined;
   const result = await fetchRedgifsSearch({ tags, niche, searchText, order, count, page, type });
   res.setHeader('Cache-Control', 'public, max-age=120');
+  res.json(result);
+});
+
+app.get('/api/rule34/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ id: 'rule34', ...defaultRule34Service.getStatus() });
+});
+
+app.get('/api/rule34/search', async (req, res) => {
+  const tagsRaw = String(req.query['tags'] || '').trim();
+  const tags = tagsRaw
+    ? tagsRaw
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 8)
+    : [];
+  const pid = Number(req.query['pid']) || 0;
+  const limit = Number(req.query['limit']) || 40;
+  const hideAiMade = req.query['hideAi'] !== '0';
+  const result = await defaultRule34Service.searchPosts({ tags, pid, limit, hideAiMade });
+  res.setHeader('Cache-Control', 'public, max-age=120');
+  res.json(result);
+});
+
+app.get('/api/rule34/tags', async (req, res) => {
+  const namesRaw = String(req.query['names'] || req.query['name'] || '').trim();
+  const names = namesRaw
+    ? namesRaw
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 20)
+    : [];
+  const result = await defaultRule34Service.fetchTagCounts(names);
+  res.setHeader('Cache-Control', 'public, max-age=600');
   res.json(result);
 });
 

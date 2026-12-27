@@ -238,7 +238,7 @@ export function isUnsafeText(text: string, options?: { confirmedDrawnOr3D?: bool
   if (!text) return false;
   if (isUnderageText(text)) return true;
   if (isLeakedText(text)) return true;
-  if (options?.confirmedDrawnOr3D) return false;
+  if (options && typeof options === 'object' && options.confirmedDrawnOr3D) return false;
   return isRealOnlyUnsafeText(text);
 }
 

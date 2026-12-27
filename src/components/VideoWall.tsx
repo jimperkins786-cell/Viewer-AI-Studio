@@ -5,7 +5,7 @@ import { postMediaAspect } from '../core/autoFit';
 import { canLevel, evenedVolume, firstGain, levelVolume, listenable } from '../core/evenVolume';
 import { resolveVideoMp4ForQuality } from '../core/mediaQuality';
 import { extractRedditVideoId } from '../core/mediaResolver';
-import type { RedditPost } from '../core/types';
+import { postOriginLabel, type RedditPost } from '../core/types';
 import { videoCoordinator } from '../core/videoCoordinator';
 import { nextOnWall, wallColumns } from '../core/wallLayout';
 import { useKept } from '../store/kept';
@@ -381,7 +381,7 @@ function Tile({ post: rawPost, audible, chosen, paused, loop, wide, blurred, onR
       >
         <span className="min-w-0 text-white text-xs">
           <span className="block truncate font-medium">{post.title}</span>
-          <span className="block truncate text-white/65">{post.origin ? 'RedGIFs' : `r/${post.subreddit}`}</span>
+          <span className="block truncate text-white/65">{postOriginLabel(post)}</span>
         </span>
         <span className="flex gap-1 shrink-0 pointer-events-auto">
           {!post.origin && (

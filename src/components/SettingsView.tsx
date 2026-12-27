@@ -1,4 +1,4 @@
-import React, { useState, useRef, useSyncExternalStore } from 'react';
+import React, { useEffect, useState, useRef, useSyncExternalStore } from 'react';
 import { SettingsFinder } from './SettingsFinder';
 import { ToolSettings } from './ToolSettings';
 import { AppLink } from './AppLink';
@@ -41,9 +41,19 @@ import {
   type DefaultSortScope,
 } from '../core/defaultSorts';
 import { MEDIA_QUALITY_META } from '../core/mediaQuality';
+import { apiClient } from '../core/apiClient';
 import { lookStatus, onLookStatus, setLookMatching, type LookStatus } from '../core/lookMatcher';
 import { pictureModelsSupported } from '../core/pictureHelpers';
 import { onTagStatus, setPictureTagging, tagStatus, type TagStatus } from '../core/pictureTagger';
+import {
+  isRule34Enabled,
+  isRule34HideAiMade,
+  onTaggedSourceChange,
+  setRule34Enabled,
+  setRule34HideAiMade,
+  taggedSourcesSupported,
+  type TaggedSourceStatus,
+} from '../core/taggedSource';
 import {
   DEFAULT_UI_SCALE,
   MAX_UI_SCALE,
@@ -80,29 +90,99 @@ function tagStatusText(status: TagStatus): string {
 function PictureModelSettings({ disabled }: { disabled: boolean }) {
   const looks = useSyncExternalStore(onLookStatus, lookStatus);
   const tags = useSyncExternalStore(onTagStatus, tagStatus);
+  const r34On = useSyncExternalStore(onTaggedSourceChange, isRule34Enabled);
+  const r34HideAi = useSyncExternalStore(onTaggedSourceChange, isRule34HideAiMade);
+  const [r34Status, setR34Status] = useState<TaggedSourceStatus | null>(null);
+
+  useEffect(() => {
+    if (!taggedSourcesSupported()) return;
+    let alive = true;
+    void apiClient.getRule34Status().then((st) => {
+      if (alive) setR34Status(st);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [r34On]);
+
   if (!pictureModelsSupported()) return null;
   const rows = [
     { id: 'match-by-looks', name: 'Match by looks in “More like this”', text: LOOK_STATUS_TEXT[looks], on: looks !== 'off', set: setLookMatching },
     { id: 'tag-by-picture', name: 'Tag posts by their picture in “More like this”', text: tagStatusText(tags), on: tags.state !== 'off', set: setPictureTagging },
   ];
-  return rows.map(({ id, name, text, on, set }) => (
-    <label key={id} className="flex items-center justify-between gap-3 p-2.5 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--border-subtle)' }}>
-      <span style={{ color: 'var(--text-primary)' }}>
-        {name}
-        <span className="block text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }} data-testid={`${id}-status`}>
-          {text}
-        </span>
-      </span>
-      <input
-        type="checkbox"
-        data-testid={`setting-${id}`}
-        checked={on}
-        disabled={disabled}
-        onChange={(e) => void set(e.target.checked)}
-        className="accent-[var(--accent)] shrink-0"
-      />
-    </label>
-  ));
+
+  const r34MissingKey = r34Status !== null && !r34Status.configured;
+  const r34Text = r34MissingKey
+    ? `Key not found on this PC. Create ${r34Status.keyFilePath || 'rule34-key.json'} with {"user_id":"...","api_key":"..."} (or set RULE34_USER_ID and RULE34_API_KEY).`
+    : r34On
+      ? 'On for this computer. Searches drawn/3D posts (score 20+, 7+ days old) and checks each picture on this device before showing it.'
+      : 'Use Rule34.xxx for drawn, animated and 3D discovery in “More like this” and “For You”. Off by default; needs an API key and runs the on-device safety check before showing posts.';
+
+  return (
+    <>
+      {rows.map(({ id, name, text, on, set }) => (
+        <label key={id} className="flex items-center justify-between gap-3 p-2.5 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--border-subtle)' }}>
+          <span style={{ color: 'var(--text-primary)' }}>
+            {name}
+            <span className="block text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }} data-testid={`${id}-status`}>
+              {text}
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            data-testid={`setting-${id}`}
+            checked={on}
+            disabled={disabled}
+            onChange={(e) => void set(e.target.checked)}
+            className="accent-[var(--accent)] shrink-0"
+          />
+        </label>
+      ))}
+      {taggedSourcesSupported() && (
+        <div className="space-y-2">
+          <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--border-subtle)' }}>
+            <span style={{ color: 'var(--text-primary)' }}>
+              Rule34.xxx source for drawn &amp; 3D content
+              <span className="block text-[11px] mt-0.5" style={{ color: r34MissingKey ? '#F59E0B' : 'var(--text-muted)' }} data-testid="rule34-source-status">
+                {r34Text}
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              data-testid="setting-source-rule34"
+              checked={r34On}
+              disabled={disabled || r34MissingKey}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setRule34Enabled(next);
+                // Turning Rule34 on also ensures the on-device safety tagger is enabled
+                if (next && tagStatus().state === 'off') {
+                  void setPictureTagging(true);
+                }
+              }}
+              className="accent-[var(--accent)] shrink-0"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-3 p-2.5 pl-5 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--border-subtle)' }}>
+            <span style={{ color: 'var(--text-primary)' }}>
+              Hide AI-made posts from Rule34.xxx
+              <span className="block text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                Filters out posts tagged as AI-generated (on by default).
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              data-testid="setting-source-rule34-hide-ai"
+              checked={r34HideAi}
+              disabled={disabled}
+              onChange={(e) => setRule34HideAiMade(e.target.checked)}
+              className="accent-[var(--accent)] shrink-0"
+            />
+          </label>
+        </div>
+      )}
+    </>
+  );
 }
 
 const THEMES: Array<{ id: ThemeId; name: string; swatch: string; desc: string }> = [

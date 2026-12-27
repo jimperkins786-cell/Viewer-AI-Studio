@@ -31,6 +31,7 @@ export const DOWNLOAD_DOMAIN_ALLOWLIST = [
   'redditmedia.com',
   'imgur.com',
   'redgifs.com',
+  'rule34.xxx',
   'giphy.com',
   'tenor.com',
   'catbox.moe',
