@@ -1787,7 +1787,8 @@ export interface ViewerStoreState {
   resetAllWeights: () => void;
   createCustomFeed: (name: string, subreddits: string[], description?: string) => FeedConfig;
   updateFeed: (feedId: string, patch: Partial<Pick<FeedConfig, 'name' | 'subreddits' | 'description' | 'visibility'>>) => void;
-  deleteCustomFeed: (feedId: string) => void;
+  renameFeed: (feedId: string, name: string) => Promise<boolean>;
+  deleteCustomFeed: (feedId: string) => Promise<boolean>;
   addSubToFeed: (feedId: string, sub: string) => void;
   removeSubFromFeed: (feedId: string, sub: string) => void;
   syncFeedToRedditMulti: (feedId: string) => Promise<void>;
@@ -5974,16 +5975,151 @@ const store = create<ViewerStoreState>((set, get) => ({
     persistLightweightPrefs(get());
   },
 
-  deleteCustomFeed: (feedId) => {
+  renameFeed: async (feedId, name) => {
+    const trimmed = name.trim().slice(0, 120);
     const target = get().feeds.find((f) => f.id === feedId);
+    if (!target || !trimmed || trimmed === target.name) return false;
+    if (target.kind === 'multi' && !get().account.connected) {
+      get().pushToast({
+        message: 'Connect your Reddit account to rename synced multireddits.',
+        tone: 'error',
+      });
+      return false;
+    }
+
+    const oldName = target.name;
+    const prevAccountMultis = get().account.multireddits;
     set((state) => ({
-      feeds: state.feeds.filter((f) => f.id !== feedId),
-      activeFeedId: state.activeFeedId === feedId ? STARTER_FEEDS[0].id : state.activeFeedId,
+      feeds: state.feeds.map((f) => (f.id === feedId ? { ...f, name: trimmed } : f)),
+      account:
+        target.kind === 'multi' && target.sourcePath
+          ? {
+              ...state.account,
+              multireddits: state.account.multireddits.map((m) =>
+                m.path.replace(/^\/+/, '').toLowerCase() === target.sourcePath
+                  ? { ...m, displayName: trimmed }
+                  : m,
+              ),
+            }
+          : state.account,
     }));
     persistLightweightPrefs(get());
-    if (target?.kind === 'multi' && target.sourcePath && get().account.connected) {
-      apiClient.deleteMultireddit(target.sourcePath).catch(() => {});
+
+    if (target.kind === 'multi' && target.sourcePath) {
+      try {
+        const res = await apiClient.syncMultireddit({
+          displayName: trimmed,
+          subreddits: target.subreddits,
+          visibility: target.visibility || 'private',
+          sourcePath: target.sourcePath,
+          description: target.description,
+        });
+        const normPath = res.multireddit.path.replace(/^\/+/, '').toLowerCase();
+        const serverName = res.multireddit.displayName || trimmed;
+        get().runWithoutUndo(() =>
+          set((state) => ({
+            feeds: state.feeds.map((f) =>
+              f.id === feedId ? { ...f, name: serverName, sourcePath: normPath } : f,
+            ),
+            account: {
+              ...state.account,
+              multireddits: state.account.multireddits.map((m) =>
+                m.path.replace(/^\/+/, '').toLowerCase() === target.sourcePath
+                  ? { ...m, displayName: serverName, path: res.multireddit.path }
+                  : m,
+              ),
+            },
+          })),
+        );
+        persistLightweightPrefs(get());
+        get().pushToast({ message: `Renamed "${oldName}" to "${serverName}" on Reddit.`, tone: 'success' });
+        return true;
+      } catch (err) {
+        get().runWithoutUndo(() =>
+          set((state) => ({
+            feeds: state.feeds.map((f) => (f.id === feedId ? { ...f, name: oldName } : f)),
+            account: { ...state.account, multireddits: prevAccountMultis },
+          })),
+        );
+        persistLightweightPrefs(get());
+        get().pushToast({
+          message: `Could not rename "${oldName}" on Reddit: ${err instanceof Error ? err.message : 'Request failed'}`,
+          tone: 'error',
+        });
+        return false;
+      }
     }
+
+    get().pushToast({ message: `Renamed feed to "${trimmed}".`, tone: 'success' });
+    return true;
+  },
+
+  deleteCustomFeed: async (feedId) => {
+    const stateBefore = get();
+    const targetIndex = stateBefore.feeds.findIndex((f) => f.id === feedId);
+    const target = targetIndex >= 0 ? stateBefore.feeds[targetIndex] : undefined;
+    if (!target) return false;
+    if (target.kind === 'multi' && !stateBefore.account.connected) {
+      get().pushToast({
+        message: 'Connect your Reddit account to delete synced multireddits.',
+        tone: 'error',
+      });
+      return false;
+    }
+
+    const wasActive = stateBefore.activeFeedId === feedId;
+    const wasVisible = wasActive && stateBefore.section === 'feed' && !stateBefore.activeSubreddit;
+    const prevAccountMultis = stateBefore.account.multireddits;
+    const remaining = stateBefore.feeds.filter((f) => f.id !== feedId);
+    const fallbackFeedId = stateBefore.account.connected
+      ? 'reddit-home'
+      : remaining[0]?.id || 'global-popular';
+
+    set((state) => ({
+      feeds: state.feeds.filter((f) => f.id !== feedId),
+      activeFeedId: state.activeFeedId === feedId ? fallbackFeedId : state.activeFeedId,
+      account:
+        target.kind === 'multi' && target.sourcePath
+          ? {
+              ...state.account,
+              multireddits: state.account.multireddits.filter(
+                (m) => m.path.replace(/^\/+/, '').toLowerCase() !== target.sourcePath,
+              ),
+            }
+          : state.account,
+    }));
+    persistLightweightPrefs(get());
+
+    if (target.kind === 'multi' && target.sourcePath) {
+      try {
+        await apiClient.deleteMultireddit(target.sourcePath);
+        if (wasVisible) void get().loadActiveFeed(false);
+        get().pushToast({ message: `Deleted "${target.name}" from Reddit.`, tone: 'info' });
+        return true;
+      } catch (err) {
+        get().runWithoutUndo(() =>
+          set((state) => {
+            const restored = state.feeds.filter((f) => f.id !== target.id);
+            restored.splice(Math.min(targetIndex, restored.length), 0, target);
+            return {
+              feeds: restored,
+              activeFeedId: wasActive ? feedId : state.activeFeedId,
+              account: { ...state.account, multireddits: prevAccountMultis },
+            };
+          }),
+        );
+        persistLightweightPrefs(get());
+        get().pushToast({
+          message: `Could not delete "${target.name}" on Reddit: ${err instanceof Error ? err.message : 'Request failed'}`,
+          tone: 'error',
+        });
+        return false;
+      }
+    }
+
+    if (wasVisible) void get().loadActiveFeed(false);
+    get().pushToast({ message: `Deleted "${target.name}".`, tone: 'info' });
+    return true;
   },
 
   addSubToFeed: (feedId, sub) => {

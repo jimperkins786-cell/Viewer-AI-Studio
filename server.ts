@@ -772,8 +772,8 @@ app.post('/api/multi/sync-to-reddit', requireSafeOrigin, async (req, res) => {
   const description = typeof req.body?.description === 'string' ? req.body.description : '';
   const existingPath = typeof req.body?.sourcePath === 'string' ? req.body.sourcePath.trim() : '';
 
-  if (!displayName || subreddits.length === 0) {
-    res.status(400).json({ error: 'Display name and at least one subreddit are required.' });
+  if (!displayName || (!existingPath && subreddits.length === 0)) {
+    res.status(400).json({ error: existingPath ? 'Display name is required.' : 'Display name and at least one subreddit are required.' });
     return;
   }
 

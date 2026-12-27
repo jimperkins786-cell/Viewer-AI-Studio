@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   BarChart3,
   Bookmark,
+  Check,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -14,6 +15,7 @@ import {
   Layers,
   Lock,
   Moon,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -90,6 +92,7 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
     openRandomSubreddit,
     expandUserProfileToPage,
     createCustomFeed,
+    renameFeed,
     deleteCustomFeed,
     followedUsers,
     settings,
@@ -126,6 +129,9 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [newSubs, setNewSubs] = useState('');
+  const [renamingFeedId, setRenamingFeedId] = useState<string | null>(null);
+  const [renameFeedText, setRenameFeedText] = useState('');
+  const [confirmDeleteFeedId, setConfirmDeleteFeedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Record<SidebarSectionKey, boolean>>(loadCollapsedSections);
   const [subFilterQuery, setSubFilterQuery] = useState('');
   const [userFilterQuery, setUserFilterQuery] = useState('');
@@ -155,6 +161,20 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
     setCreating(false);
     selectFeed(created.id);
     onCloseMobile?.();
+  };
+
+  const startRenameFeed = (feedId: string, currentName: string) => {
+    setConfirmDeleteFeedId(null);
+    setRenamingFeedId(feedId);
+    setRenameFeedText(currentName);
+  };
+
+  const handleRenameFeed = async (e: React.FormEvent, feedId: string) => {
+    e.preventDefault();
+    const next = renameFeedText.trim();
+    if (!next) return;
+    setRenamingFeedId(null);
+    await renameFeed(feedId, next);
   };
 
   const multiFeeds = feeds.filter((f) => f.kind === 'multi');
@@ -651,35 +671,154 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
             </div>
             {!collapsed.multireddits && (
               <div className="space-y-0.5">
+                {!account.connected && (
+                  <p className="px-3 py-1 text-[11px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                    Connect Reddit to rename or delete synced multireddits.
+                  </p>
+                )}
                 {multiFeeds.map((feed) => {
                   const isActive =
                     section === 'feed' && !activeSubreddit && activeFeedId === feed.id;
+                  const isRenaming = renamingFeedId === feed.id;
+                  const isConfirmingDelete = confirmDeleteFeedId === feed.id;
+                  const multiLocked = !account.connected;
                   return (
-                    <AppLink
-                      key={feed.id}
-                      data-prefetch-feed={feed.id}
-                      to={feedPath(feed.id)}
-                      onClick={() => {
-                        selectFeed(feed.id);
-                        onCloseMobile?.();
-                      }}
-                      className={navItemClass(isActive)}
-                      style={{
-                        backgroundColor: isActive ? 'var(--bg-elevated)' : 'transparent',
-                        color: 'var(--text-primary)',
-                      }}
-                    >
-                      <span className="flex items-center gap-2.5 truncate">
-                        <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
-                        <span className="truncate">{feed.name}</span>
-                      </span>
-                      <span
-                        className="font-mono-tabular text-xs shrink-0"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        {feed.subreddits.length}
-                      </span>
-                    </AppLink>
+                    <div key={feed.id} className="space-y-1">
+                      {isRenaming ? (
+                        <form
+                          onSubmit={(e) => void handleRenameFeed(e, feed.id)}
+                          className="flex items-center gap-1 px-2 py-1 rounded-lg border"
+                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                        >
+                          <input
+                            type="text"
+                            value={renameFeedText}
+                            onChange={(e) => setRenameFeedText(e.target.value)}
+                            aria-label={`Rename multireddit ${feed.name}`}
+                            data-testid={`rename-feed-input-${feed.id}`}
+                            autoFocus
+                            className="flex-1 min-w-0 px-1.5 py-0.5 text-xs rounded bg-transparent focus:outline-none"
+                            style={{ color: 'var(--text-primary)' }}
+                          />
+                          <button
+                            type="submit"
+                            aria-label="Save rename"
+                            className="min-h-[28px] min-w-[28px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                            style={{ color: 'var(--accent)' }}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRenamingFeedId(null)}
+                            aria-label="Cancel rename"
+                            className="min-h-[28px] min-w-[28px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="flex items-center gap-0.5">
+                          <AppLink
+                            data-prefetch-feed={feed.id}
+                            to={feedPath(feed.id)}
+                            onClick={() => {
+                              selectFeed(feed.id);
+                              onCloseMobile?.();
+                            }}
+                            className={navItemClass(isActive)}
+                            style={{
+                              backgroundColor: isActive ? 'var(--bg-elevated)' : 'transparent',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            <span className="flex items-center gap-2.5 truncate">
+                              <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                              <span className="truncate">{feed.name}</span>
+                            </span>
+                            <span
+                              className="font-mono-tabular text-xs shrink-0"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {feed.subreddits.length}
+                            </span>
+                          </AppLink>
+                          <button
+                            type="button"
+                            disabled={multiLocked}
+                            onClick={() => startRenameFeed(feed.id, feed.name)}
+                            aria-label={`Rename multireddit ${feed.name}`}
+                            title={
+                              multiLocked
+                                ? 'Connect Reddit to rename synced multireddits'
+                                : `Rename ${feed.name}`
+                            }
+                            data-testid={`rename-feed-btn-${feed.id}`}
+                            className="p-1.5 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 focus:opacity-100 disabled:opacity-30 shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={multiLocked}
+                            onClick={() => {
+                              setRenamingFeedId(null);
+                              setConfirmDeleteFeedId(isConfirmingDelete ? null : feed.id);
+                            }}
+                            aria-label={`Delete multireddit ${feed.name}`}
+                            title={
+                              multiLocked
+                                ? 'Connect Reddit to delete synced multireddits'
+                                : `Delete ${feed.name}`
+                            }
+                            data-testid={`delete-feed-btn-${feed.id}`}
+                            className="p-1.5 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 focus:opacity-100 disabled:opacity-30 shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                      {isConfirmingDelete && (
+                        <div
+                          data-testid={`confirm-delete-multi-${feed.id}`}
+                          className="mx-1 p-2 rounded-lg border text-[11.5px] space-y-2"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          <p>
+                            Delete <strong style={{ color: 'var(--text-primary)' }}>{feed.name}</strong>? This will also delete it from your Reddit account.
+                          </p>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmDeleteFeedId(null);
+                                void deleteCustomFeed(feed.id);
+                              }}
+                              data-testid={`confirm-delete-multi-yes-${feed.id}`}
+                              className="px-2.5 py-1 rounded text-xs font-semibold"
+                              style={{ backgroundColor: '#DC2626', color: '#FFFFFF' }}
+                            >
+                              Delete from Reddit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteFeedId(null)}
+                              className="px-2.5 py-1 rounded text-xs hover:bg-[var(--bg-hover)]"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -783,45 +922,95 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
               <div className="space-y-0.5">
                 {customFeeds.map((feed) => {
                   const isActive = section === 'feed' && !activeSubreddit && activeFeedId === feed.id;
+                  const isRenaming = renamingFeedId === feed.id;
                   return (
-                    <div key={feed.id} className="group flex items-center gap-1">
-                      <AppLink
-                        data-prefetch-feed={feed.id}
-                        to={feedPath(feed.id)}
-                        onClick={() => {
-                          selectFeed(feed.id);
-                          onCloseMobile?.();
-                        }}
-                        className={navItemClass(isActive)}
-                        style={{
-                          backgroundColor: isActive ? 'var(--bg-elevated)' : 'transparent',
-                          color: 'var(--text-primary)',
-                        }}
-                      >
-                        <span className="flex items-center gap-2.5 truncate">
-                          <FolderPlus
-                            className="w-3.5 h-3.5 shrink-0"
-                            style={{ color: isActive ? 'var(--accent)' : 'var(--text-muted)' }}
+                    <div key={feed.id} className="flex items-center gap-0.5">
+                      {isRenaming ? (
+                        <form
+                          onSubmit={(e) => void handleRenameFeed(e, feed.id)}
+                          className="flex-1 flex items-center gap-1 px-2 py-1 rounded-lg border"
+                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                        >
+                          <input
+                            type="text"
+                            value={renameFeedText}
+                            onChange={(e) => setRenameFeedText(e.target.value)}
+                            aria-label={`Rename feed ${feed.name}`}
+                            data-testid={`rename-feed-input-${feed.id}`}
+                            autoFocus
+                            className="flex-1 min-w-0 px-1.5 py-0.5 text-xs rounded bg-transparent focus:outline-none"
+                            style={{ color: 'var(--text-primary)' }}
                           />
-                          <span className="truncate">{feed.name}</span>
-                        </span>
-                        <span
-                          className="font-mono-tabular text-xs shrink-0"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          {feed.subreddits.length}
-                        </span>
-                      </AppLink>
-                      {customFeeds.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => deleteCustomFeed(feed.id)}
-                          aria-label={`Delete feed ${feed.name}`}
-                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded hover:bg-[var(--bg-hover)] transition-opacity"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          <button
+                            type="submit"
+                            aria-label="Save rename"
+                            className="min-h-[28px] min-w-[28px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                            style={{ color: 'var(--accent)' }}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRenamingFeedId(null)}
+                            aria-label="Cancel rename"
+                            className="min-h-[28px] min-w-[28px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <AppLink
+                            data-prefetch-feed={feed.id}
+                            to={feedPath(feed.id)}
+                            onClick={() => {
+                              selectFeed(feed.id);
+                              onCloseMobile?.();
+                            }}
+                            className={navItemClass(isActive)}
+                            style={{
+                              backgroundColor: isActive ? 'var(--bg-elevated)' : 'transparent',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            <span className="flex items-center gap-2.5 truncate">
+                              <FolderPlus
+                                className="w-3.5 h-3.5 shrink-0"
+                                style={{ color: isActive ? 'var(--accent)' : 'var(--text-muted)' }}
+                              />
+                              <span className="truncate">{feed.name}</span>
+                            </span>
+                            <span
+                              className="font-mono-tabular text-xs shrink-0"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {feed.subreddits.length}
+                            </span>
+                          </AppLink>
+                          <button
+                            type="button"
+                            onClick={() => startRenameFeed(feed.id, feed.name)}
+                            aria-label={`Rename feed ${feed.name}`}
+                            title={`Rename ${feed.name}`}
+                            data-testid={`rename-feed-btn-${feed.id}`}
+                            className="p-1.5 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 focus:opacity-100 shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void deleteCustomFeed(feed.id)}
+                            aria-label={`Delete feed ${feed.name}`}
+                            title={`Delete ${feed.name}`}
+                            data-testid={`delete-feed-btn-${feed.id}`}
+                            className="p-1.5 rounded hover:bg-[var(--bg-hover)] opacity-70 hover:opacity-100 focus:opacity-100 shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
                       )}
                     </div>
                   );

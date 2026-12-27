@@ -428,14 +428,34 @@ export function installUndo({ store, capturePosition, scrollTo, persist }: UndoD
       };
     });
   }
+  wrap('renameFeed', (before, after, [id]) => {
+    const was = before.feeds.find((f) => f.id === id);
+    const now = after.feeds.find((f) => f.id === id);
+    if (!was || !now || was.name === now.name) return null;
+    return {
+      label: `Rename ${was.name}`,
+      undo: () => void get().renameFeed(String(id), was.name),
+      redo: () => void get().renameFeed(String(id), now.name),
+    };
+  });
   wrap('deleteCustomFeed', (before, after, [id]) => {
     const index = before.feeds.findIndex((f) => f.id === id);
     const feed = before.feeds[index];
     if (!feed || after.feeds.length === before.feeds.length) return null;
+    const wasActive = before.activeFeedId === id;
+    const wasVisible = wasActive && before.section === 'feed' && !before.activeSubreddit;
     return {
       label: `Delete ${feed.name}`,
-      undo: () => putFeed(feed, index),
-      redo: () => get().deleteCustomFeed(feed.id),
+      undo: () => {
+        putFeed(feed, index);
+        if (wasActive) {
+          store.setState({ activeFeedId: feed.id });
+          if (wasVisible && get().section === 'feed' && !get().activeSubreddit) {
+            void get().loadActiveFeed(false);
+          }
+        }
+      },
+      redo: () => void get().deleteCustomFeed(feed.id),
     };
   });
 

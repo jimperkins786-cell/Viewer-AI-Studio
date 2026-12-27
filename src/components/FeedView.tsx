@@ -2,16 +2,19 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowUpDown,
+  Check,
   CheckCheck,
   ChevronDown,
   ChevronUp,
   Compass,
   FolderPlus,
   Layers,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  Trash2,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -138,6 +141,8 @@ export function FeedView() {
     anchorClimbActive,
     activateWindowAnchorClimb,
     dismissWindowAnchor,
+    renameFeed,
+    deleteCustomFeed,
   } = useViewerStore();
 
   const [pullDistance, setPullDistance] = useState(0);
@@ -145,10 +150,15 @@ export function FeedView() {
   const [multiPanelOpen, setMultiPanelOpen] = useState(false);
   const [multiAddInput, setMultiAddInput] = useState('');
   const [multiSuggestions, setMultiSuggestions] = useState<SubredditAbout[]>([]);
+  const [renamingActiveFeed, setRenamingActiveFeed] = useState(false);
+  const [renameActiveText, setRenameActiveText] = useState('');
+  const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
   const pullStartYRef = useRef<number | null>(null);
 
   useEffect(() => {
     setMultiPanelOpen(false);
+    setRenamingActiveFeed(false);
+    setConfirmDeleteActive(false);
   }, [activeFeedId]);
 
   const activeMultiFeed = useMemo(
@@ -508,50 +518,174 @@ export function FeedView() {
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0 flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex items-center gap-2 flex-1">
               <Layers className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-              <h2
-                className="font-display text-sm sm:text-base font-bold truncate"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {activeMultiFeed.name}
-              </h2>
-              <span
-                className="font-mono-tabular text-[11px] shrink-0"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                {activeMultiFeed.subreddits.length}{' '}
-                {activeMultiFeed.subreddits.length === 1 ? 'sub' : 'subs'}
-              </span>
-              {activeMultiFeed.kind === 'multi' && account.connected && (
-                <span
-                  className="hidden sm:inline text-[10.5px] font-medium px-1.5 py-0.5 rounded border shrink-0"
-                  style={{
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-muted)',
+              {renamingActiveFeed ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const next = renameActiveText.trim();
+                    if (!next) return;
+                    setRenamingActiveFeed(false);
+                    void renameFeed(activeMultiFeed.id, next);
                   }}
+                  className="flex items-center gap-1.5 flex-1 min-w-0"
                 >
-                  Two-way Reddit sync
-                </span>
+                  <input
+                    type="text"
+                    value={renameActiveText}
+                    onChange={(e) => setRenameActiveText(e.target.value)}
+                    aria-label="New feed name"
+                    autoFocus
+                    className="flex-1 min-w-0 max-w-[220px] px-2 py-1 text-xs rounded-lg border bg-transparent"
+                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                  />
+                  <button
+                    type="submit"
+                    aria-label="Save feed name"
+                    className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-lg border hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRenamingActiveFeed(false)}
+                    aria-label="Cancel rename"
+                    className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-lg border hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </form>
+              ) : (
+                <>
+                  <h2
+                    className="font-display text-sm sm:text-base font-bold truncate"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    {activeMultiFeed.name}
+                  </h2>
+                  <span
+                    className="font-mono-tabular text-[11px] shrink-0"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {activeMultiFeed.subreddits.length}{' '}
+                    {activeMultiFeed.subreddits.length === 1 ? 'sub' : 'subs'}
+                  </span>
+                  {activeMultiFeed.kind === 'multi' && (
+                    <span
+                      className="hidden sm:inline text-[10.5px] font-medium px-1.5 py-0.5 rounded border shrink-0"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      {account.connected ? 'Two-way Reddit sync' : 'Reddit disconnected'}
+                    </span>
+                  )}
+                </>
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setMultiPanelOpen((v) => !v)}
-              data-testid="multireddit-toggle-btn"
-              className="px-2.5 py-1 rounded-lg border text-xs font-medium flex items-center gap-1 hover:bg-[var(--bg-hover)] shrink-0"
-              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-            >
-              <span>{multiPanelOpen ? 'Hide subs' : 'View / Edit subs'}</span>
-              {multiPanelOpen ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!renamingActiveFeed && (
+                <>
+                  <button
+                    type="button"
+                    disabled={activeMultiFeed.kind === 'multi' && !account.connected}
+                    onClick={() => {
+                      setConfirmDeleteActive(false);
+                      setRenameActiveText(activeMultiFeed.name);
+                      setRenamingActiveFeed(true);
+                    }}
+                    title={
+                      activeMultiFeed.kind === 'multi' && !account.connected
+                        ? 'Connect Reddit to rename synced multireddits'
+                        : `Rename ${activeMultiFeed.name}`
+                    }
+                    aria-label={`Rename ${activeMultiFeed.name}`}
+                    className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-lg border hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={activeMultiFeed.kind === 'multi' && !account.connected}
+                    onClick={() => {
+                      if (activeMultiFeed.kind === 'multi') {
+                        setConfirmDeleteActive((v) => !v);
+                      } else {
+                        void deleteCustomFeed(activeMultiFeed.id);
+                      }
+                    }}
+                    title={
+                      activeMultiFeed.kind === 'multi' && !account.connected
+                        ? 'Connect Reddit to delete synced multireddits'
+                        : `Delete ${activeMultiFeed.name}`
+                    }
+                    aria-label={`Delete ${activeMultiFeed.name}`}
+                    className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-lg border hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </>
               )}
-            </button>
+              <button
+                type="button"
+                onClick={() => setMultiPanelOpen((v) => !v)}
+                data-testid="multireddit-toggle-btn"
+                className="px-2.5 py-1 rounded-lg border text-xs font-medium flex items-center gap-1 hover:bg-[var(--bg-hover)] shrink-0"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+              >
+                <span>{multiPanelOpen ? 'Hide subs' : 'View / Edit subs'}</span>
+                {multiPanelOpen ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
           </div>
+
+          {confirmDeleteActive && activeMultiFeed.kind === 'multi' && (
+            <div
+              className="p-2.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <span>
+                Delete <strong style={{ color: 'var(--text-primary)' }}>{activeMultiFeed.name}</strong>? This will also delete it from your Reddit account.
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDeleteActive(false);
+                    void deleteCustomFeed(activeMultiFeed.id);
+                  }}
+                  className="px-3 py-1 rounded-lg text-xs font-semibold"
+                  style={{ backgroundColor: '#DC2626', color: '#FFFFFF' }}
+                >
+                  Delete from Reddit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteActive(false)}
+                  className="px-2.5 py-1 rounded-lg text-xs hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
 
           {multiPanelOpen && (
             <div className="space-y-2.5 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
