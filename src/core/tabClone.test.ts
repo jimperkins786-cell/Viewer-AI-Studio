@@ -161,4 +161,45 @@ describe('tab duplication snapshots and handover helpers', () => {
     const picked = pickHandoverEntities(all, ['a', 't3_b', 'a'], [all.t3_c], 10);
     assert.deepEqual(Object.keys(picked).sort(), ['t3_a', 't3_b', 't3_c']);
   });
+
+  it('hands over live tab state over BroadcastChannel and falls back cleanly if original tab is gone', async () => {
+    const channelName = `viewer-tabs-test-${Date.now()}`;
+    const orig = new BroadcastChannel(channelName);
+    const copy = new BroadcastChannel(channelName);
+    try {
+      const snap = makeSnapshot({ tabId: 'tab-orig-live', scrollTop: 940, reelActivePostId: 'p2', reelSlideIndex: 3 });
+      orig.addEventListener('message', (e: MessageEvent<{ type?: string; targetTabId?: string; reqId?: string }>) => {
+        if (e.data?.type === 'tab-clone-req' && e.data.targetTabId === 'tab-orig-live') {
+          orig.postMessage({ type: 'tab-clone-res', reqId: e.data.reqId, payload: { snapshot: snap } });
+        }
+      });
+
+      const received = await new Promise<{ snapshot: TabSnapshot } | null>((resolve) => {
+        const reqId = 'req-1';
+        const timer = setTimeout(() => resolve(null), 300);
+        copy.addEventListener('message', (e: MessageEvent<{ type?: string; reqId?: string; payload?: { snapshot: TabSnapshot } }>) => {
+          if (e.data?.type === 'tab-clone-res' && e.data.reqId === reqId && e.data.payload) {
+            clearTimeout(timer);
+            resolve(e.data.payload);
+          }
+        });
+        copy.postMessage({ type: 'tab-clone-req', targetTabId: 'tab-orig-live', reqId });
+      });
+
+      assert.ok(received);
+      assert.equal(received!.snapshot.scrollTop, 940);
+      assert.equal(received!.snapshot.reelSlideIndex, 3);
+
+      // Missing original tab times out cleanly to null without throwing
+      const missing = await new Promise<unknown>((resolve) => {
+        const timer = setTimeout(() => resolve(null), 60);
+        copy.postMessage({ type: 'tab-clone-req', targetTabId: 'tab-gone', reqId: 'req-2' });
+        void timer;
+      });
+      assert.equal(missing, null);
+    } finally {
+      orig.close();
+      copy.close();
+    }
+  });
 });

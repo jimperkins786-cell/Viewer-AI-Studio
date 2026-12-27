@@ -877,7 +877,7 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
                         className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
                       >
                         <UserX className="w-3.5 h-3.5" />
-                        <span className="truncate">Mute u/${post.author}</span>
+                        <span className="truncate">Mute u/{post.author}</span>
                       </button>
                     </>
                   )}
