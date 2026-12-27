@@ -5,11 +5,12 @@ import {
   Image,
   Plus,
   RotateCcw,
+  Search,
   SlidersHorizontal,
   Sparkles,
   X,
 } from 'lucide-react';
-import { pictureModelsSupported } from '../core/pictureHelpers';
+import { isModelCached, pictureModelsSupported } from '../core/pictureHelpers';
 import { onTagStatus, setPictureTagging, tagStatus } from '../core/pictureTagger';
 import { describePictureTagIndicator } from '../core/pictureTaggingUi';
 import { loadTaughtTags, onTaughtTagsChange } from '../core/taughtTags';
@@ -242,12 +243,14 @@ export function SuggestControls() {
     resetSuggestOptions,
     jumpSuggestionTrail,
     refreshSuggestions,
+    searchDeeperSuggestions,
   } = useViewerStore();
 
   const [moreOpen, setMoreOpen] = useState(false);
   const [addingTag, setAddingTag] = useState(false);
   const [newTagText, setNewTagText] = useState('');
-  const [confirmTagAction, setConfirmTagAction] = useState<'enable' | 'disable' | null>(null);
+  const [confirmTagDownload, setConfirmTagDownload] = useState(false);
+  const [taggerCached, setTaggerCached] = useState(false);
   const [teachOpen, setTeachOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 768 : false));
 
@@ -269,12 +272,34 @@ export function SuggestControls() {
     return () => mq.removeEventListener('change', sync);
   }, []);
 
+  useEffect(() => {
+    if (!modelsSupported) return;
+    let alive = true;
+    void isModelCached('tags').then((cached) => {
+      if (alive) setTaggerCached(cached);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [modelsSupported, pictureStatus.state]);
+
   if (suggest.seeds.length === 0 && !suggest.activeMixId) return null;
 
-  const { options, seedTags, seedNiches, trail, commonalitySummary, refining, comparing, tagging } = suggest;
-  const customRuleTags = Object.keys(options.tagRules).filter((t) => !seedTags.includes(t));
+  const { options, seedTags, seedNiches, trail, commonalitySummary, refining, deepSearching, comparing, tagging } = suggest;
+  const visibleNiches = seedNiches.slice(0, 4);
+  const nicheSet = new Set(visibleNiches);
+  const customRuleTags = Object.keys(options.tagRules).filter((t) => !seedTags.includes(t) && !nicheSet.has(t));
   // The user's own tags always show, however many the post has itself
-  const chipTags = Array.from(new Set([...seedTags.slice(0, 14), ...Object.keys(options.tagRules).filter((t) => seedTags.includes(t)), ...customRuleTags]));
+  const chipTags = Array.from(
+    new Set([
+      ...seedTags.filter((t) => !nicheSet.has(t)).slice(0, 14),
+      ...Object.keys(options.tagRules).filter((t) => seedTags.includes(t) && !nicheSet.has(t)),
+      ...customRuleTags,
+    ]),
+  );
+  const mustTagCount = Object.values(options.tagRules).filter((r) => r === 'must').length;
+  const fewResults =
+    !suggest.loading && !refining && !deepSearching && suggest.seeds.length > 0 && suggest.posts.length < 10;
   const allFuzzy = options.fuzzyTags !== false;
   const setTagFuzzy = (tag: string, on: boolean) => {
     const next = { ...options.fuzzyByTag };
@@ -286,6 +311,7 @@ export function SuggestControls() {
   const isDirty =
     activeOptionCount > 0 ||
     Object.keys(options.tagRules).length > 0 ||
+    Boolean(options.relaxMustTags) ||
     !allFuzzy ||
     Object.keys(options.fuzzyByTag || {}).length > 0 ||
     options.preset !== 'balanced' ||
@@ -293,17 +319,29 @@ export function SuggestControls() {
 
   const pictureInfo = describePictureTagIndicator(pictureStatus, suggest.seeds, settings.nsfwMode);
 
-  const handleConfirmPictureTag = async () => {
-    const action = confirmTagAction;
-    setConfirmTagAction(null);
-    if (!action) return;
-    if (action === 'enable') {
+  const handleTogglePictureTag = async () => {
+    if (pictureInfo.checked) {
+      // Switch off without deleting downloaded model files so re-enabling is instant
+      setConfirmTagDownload(false);
+      await setPictureTagging(false);
+      return;
+    }
+    const alreadyCached = taggerCached || (await isModelCached('tags'));
+    if (alreadyCached) {
       await setPictureTagging(true);
       if (tagStatus().state === 'on') {
         void refreshSuggestions();
       }
-    } else {
-      await setPictureTagging(false);
+      return;
+    }
+    setConfirmTagDownload(true);
+  };
+
+  const handleConfirmPictureTagDownload = async () => {
+    setConfirmTagDownload(false);
+    await setPictureTagging(true);
+    if (tagStatus().state === 'on') {
+      void refreshSuggestions();
     }
   };
 
@@ -391,23 +429,58 @@ export function SuggestControls() {
         })}
       </div>
 
-      {/* Row 2: Tag chips (nice to have -> must -> avoid) + Add tag */}
+      {/* Row 2: Niche & tag chips (nice to have -> must -> avoid) + Add tag */}
       <div className="flex flex-wrap items-center gap-1.5">
-        {seedNiches.slice(0, 3).map((niche) => (
-          <span
-            key={`niche:${niche}`}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-muted)',
-            }}
-            title="RedGIFs niche"
-          >
-            <Sparkles className="w-3 h-3" style={{ color: 'var(--accent)' }} />
-            {niche}
-          </span>
-        ))}
+        {visibleNiches.map((niche) => {
+          const rule = options.tagRules[niche];
+          const fuzzy = isTagFuzzy(options, niche);
+          const slug = niche.replace(/\s+/g, '-');
+          const look = CHIP_LOOKS[rule || 'neutral'];
+          return (
+            <span
+              key={`niche:${niche}`}
+              className={`min-h-[28px] rounded-md border text-[11.5px] font-medium inline-flex items-stretch transition-colors ${
+                rule === 'avoid' ? 'border-dashed' : ''
+              }`}
+              style={{
+                backgroundColor: rule ? look.backgroundColor : 'var(--bg-elevated)',
+                borderColor: look.borderColor,
+                color: rule ? look.color : 'var(--text-secondary)',
+              }}
+            >
+              <button
+                type="button"
+                data-testid={`suggest-niche-${slug}`}
+                data-state={rule || 'neutral'}
+                onClick={() => toggleSuggestTag(niche)}
+                aria-label={`Niche ${niche}: ${look.name}`}
+                title={`RedGIFs niche (${look.name}). Tap for ${look.next}.`}
+                className={`px-2.5 inline-flex items-center gap-1 ${rule === 'avoid' ? 'line-through' : ''}`}
+              >
+                {rule ? (
+                  <span className="font-bold">{look.sign}</span>
+                ) : (
+                  <Sparkles className="w-3 h-3 shrink-0" style={{ color: 'var(--accent)' }} />
+                )}
+                <span>{niche}</span>
+              </button>
+              {rule && (
+                <button
+                  type="button"
+                  data-testid={`suggest-fuzzy-niche-${slug}`}
+                  aria-pressed={fuzzy}
+                  aria-label={`Similar spellings of ${niche}`}
+                  title={fuzzy ? 'Similar spellings count too. Tap for this spelling only.' : 'Only this spelling. Tap to count similar ones too.'}
+                  onClick={() => setTagFuzzy(niche, !fuzzy)}
+                  className="min-w-[26px] px-1.5 border-l inline-flex items-center justify-center text-[13px] font-bold"
+                  style={{ borderColor: look.borderColor, opacity: fuzzy ? 1 : 0.4 }}
+                >
+                  {fuzzy ? '≈' : '='}
+                </button>
+              )}
+            </span>
+          );
+        })}
         {chipTags.map((tag) => {
           const rule = options.tagRules[tag];
           const own = !seedTags.includes(tag);
@@ -595,12 +668,28 @@ export function SuggestControls() {
           </span>
         </label>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {(refining || tagging || comparing) && (
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {(deepSearching || refining || tagging || comparing) && (
             <span className="text-[11px] mr-1" style={{ color: 'var(--text-muted)' }}>
-              {refining ? 'Fetching more…' : tagging ? 'Reading the picture…' : 'Comparing pictures…'}
+              {deepSearching ? 'Searching deeper…' : refining ? 'Fetching more…' : tagging ? 'Reading the picture…' : 'Comparing pictures…'}
             </span>
           )}
+          <button
+            type="button"
+            disabled={deepSearching || suggest.loading}
+            onClick={() => void searchDeeperSuggestions()}
+            data-testid="suggest-search-deeper-btn"
+            title="Run a wider multi-source search across more tag pairs, synonyms, and older top posts"
+            className="min-h-[32px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            style={{
+              borderColor: fewResults ? 'var(--accent)' : 'var(--border-strong)',
+              backgroundColor: fewResults ? 'var(--accent-soft)' : 'transparent',
+              color: fewResults ? 'var(--accent)' : 'var(--text-primary)',
+            }}
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span>{deepSearching ? 'Searching…' : 'Search deeper'}</span>
+          </button>
           {isDirty && (
             <button
               type="button"
@@ -637,6 +726,58 @@ export function SuggestControls() {
           </button>
         </div>
       </div>
+
+      {/* Helpful hint when strict tags yield very few results */}
+      {(fewResults || options.relaxMustTags) && (
+        <div
+          data-testid="suggest-few-results-bar"
+          className="pt-2 border-t flex flex-wrap items-center justify-between gap-2 text-xs"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <span style={{ color: 'var(--text-secondary)' }}>
+            {options.relaxMustTags
+              ? 'Showing partial matches (posts matching all + tags stay at the top).'
+              : suggest.posts.length === 0
+                ? 'No posts matched all of these tags yet.'
+                : `Only ${suggest.posts.length} ${suggest.posts.length === 1 ? 'result' : 'results'} so far with these tags.`}
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {mustTagCount >= 2 && (
+              <button
+                type="button"
+                data-testid="suggest-relax-must-btn"
+                aria-pressed={Boolean(options.relaxMustTags)}
+                onClick={() => updateSuggestOptions({ relaxMustTags: !options.relaxMustTags })}
+                className="min-h-[28px] px-2.5 rounded-lg border text-[11.5px] font-semibold transition-colors"
+                style={
+                  options.relaxMustTags
+                    ? {
+                        backgroundColor: 'var(--accent)',
+                        borderColor: 'var(--accent)',
+                        color: 'var(--accent-fg)',
+                      }
+                    : {
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }
+                }
+              >
+                {options.relaxMustTags ? 'Partial matches: On' : 'Include partial matches'}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={deepSearching}
+              onClick={() => void searchDeeperSuggestions()}
+              className="min-h-[28px] px-2.5 rounded-lg border text-[11.5px] font-semibold hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+            >
+              Search deeper
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Picture-tagging status & switch (hidden where models aren't supported, e.g. Android) */}
       {modelsSupported && (
@@ -683,7 +824,7 @@ export function SuggestControls() {
               aria-checked={pictureInfo.checked}
               aria-label="Tag posts by their picture"
               data-testid="suggest-picture-tag-switch"
-              onClick={() => setConfirmTagAction(pictureInfo.checked ? 'disable' : 'enable')}
+              onClick={() => void handleTogglePictureTag()}
               className="min-h-[28px] px-2.5 rounded-full border text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors shrink-0"
               style={{
                 borderColor: pictureInfo.checked ? 'var(--accent)' : 'var(--border-strong)',
@@ -709,7 +850,7 @@ export function SuggestControls() {
             </button>
           </div>
 
-          {confirmTagAction && (
+          {confirmTagDownload && (
             <div
               data-testid="suggest-picture-tag-confirm"
               className="p-2.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2"
@@ -720,27 +861,21 @@ export function SuggestControls() {
               }}
             >
               <p className="leading-snug flex-1 min-w-[200px]">
-                {confirmTagAction === 'enable'
-                  ? 'Turn on picture tagging? Downloads about 403 MB once (WD ViT v3 + 24 MB gore check) to tag untagged adult posts and run visual safety checks on this device.'
-                  : 'Turn off picture tagging? This deletes the ~403 MB downloaded models from this device.'}
+                Turn on picture tagging? Downloads about 403 MB once (WD ViT v3 + 24 MB gore check) to tag untagged adult posts and run visual safety checks on this device. Turning it off later keeps the files cached.
               </p>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => void handleConfirmPictureTag()}
+                  onClick={() => void handleConfirmPictureTagDownload()}
                   data-testid="suggest-picture-tag-confirm-yes"
                   className="px-3 py-1 rounded-lg text-xs font-semibold"
-                  style={
-                    confirmTagAction === 'enable'
-                      ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
-                      : { backgroundColor: '#DC2626', color: '#FFFFFF' }
-                  }
+                  style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
                 >
-                  {confirmTagAction === 'enable' ? 'Download (~403 MB)' : 'Turn off & delete'}
+                  Download (~403 MB)
                 </button>
                 <button
                   type="button"
-                  onClick={() => setConfirmTagAction(null)}
+                  onClick={() => setConfirmTagDownload(false)}
                   data-testid="suggest-picture-tag-confirm-cancel"
                   className="px-2.5 py-1 rounded-lg text-xs hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-secondary)' }}

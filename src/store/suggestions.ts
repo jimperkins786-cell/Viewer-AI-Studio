@@ -15,6 +15,7 @@ import { loadTaughtTags, scoreTaughtTag } from '../core/taughtTags';
 import {
   applyFeedbackToState,
   applyPreset,
+  buildDeepSearchPlan,
   buildMultiSeedProfile,
   buildSearchPlan,
   dedupeCrossPlatform,
@@ -56,6 +57,10 @@ export interface SuggestState {
   loading: boolean;
   loadingMore: boolean;
   refining: boolean;
+  /** True while an explicit "Search deeper" sweep is running. */
+  deepSearching: boolean;
+  /** Number of deeper sweeps run on this suggestion page. */
+  deepRounds: number;
   /** Pictures are being compared, see lookMatcher.ts. */
   comparing: boolean;
   /** The picture of the starting post is being read, see pictureTagger.ts. */
@@ -85,6 +90,8 @@ export const EMPTY_SUGGEST: SuggestState = {
   loading: false,
   loadingMore: false,
   refining: false,
+  deepSearching: false,
+  deepRounds: 0,
   comparing: false,
   tagging: false,
   done: false,
@@ -1056,8 +1063,8 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
         : current === 'must'
           ? 'avoid'
           : current === 'avoid'
-            ? // A tag of the post counts a little by itself; one the user added has to say so
-              get().suggest.seedTags.includes(tag)
+            ? // A tag or niche of the post counts a little by itself; one the user added has to say so
+              get().suggest.seedTags.includes(tag) || get().suggest.seedNiches.includes(tag)
               ? 'neutral'
               : 'like'
             : 'must';
@@ -1067,7 +1074,179 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
   };
 
   const resetOptions = () => {
-    updateOptions({ ...DEFAULT_SUGGEST_OPTIONS, tagRules: {}, fuzzyByTag: {} });
+    updateOptions({ ...DEFAULT_SUGGEST_OPTIONS, tagRules: {}, fuzzyByTag: {}, relaxMustTags: false });
+  };
+
+  /**
+   * Explicit "Search deeper" sweep: fans out wider across Reddit (multiple time windows, pairs,
+   * individual required tags, and synonyms), RedGIFs (deeper page + tags), and Rule34 (multiple queries).
+   */
+  const searchDeeper = async (): Promise<void> => {
+    const st = get();
+    const run = runs.get(currentKey());
+    if (!run || run.seeds.length === 0 || st.suggest.deepSearching) return;
+
+    const hide = st.settings.nsfwMode === 'hide';
+    const native = isNativeCapacitor();
+    const profile = run.profile || buildMultiSeedProfile(run.seeds);
+    run.profile = profile;
+    run.emptyRounds = 0;
+    const excludeSet = new Set(run.seeds.map((s) => s.fullName));
+    const plan = buildDeepSearchPlan(profile, run.options, [...run.relatedSubs]);
+    const deepIdx = st.suggest.deepRounds;
+    const targetCount = Math.max(PAGE, st.suggest.posts.length + PAGE);
+    const taste = run.taste || tasteNow();
+
+    store.setState((s) => ({
+      suggest: { ...s.suggest, deepSearching: true, refining: true, done: false },
+    }));
+
+    const take = (posts: RedditPost[]) => {
+      let added = 0;
+      for (const p of posts) {
+        if (!p || excludeSet.has(p.fullName) || isBlockedBySafetyGuard(p)) continue;
+        const existing = run.pool.get(p.fullName);
+        if (!existing) {
+          run.pool.set(p.fullName, p);
+          personalIndex.record(p);
+          added += 1;
+        } else if (p.redgifsTags?.length && !existing.redgifsTags?.length) {
+          run.pool.set(p.fullName, {
+            ...existing,
+            redgifsTags: p.redgifsTags,
+            redgifsNiches: p.redgifsNiches,
+            redgifsViews: p.redgifsViews,
+          });
+        }
+      }
+      if (added > 0 && isOnScreen(run) && runs.get(run.key) === run) {
+        renderSimilarPool(run, taste, targetCount, { deepSearching: true, refining: true }, !atTop());
+      }
+    };
+
+    const tasks: Array<Promise<unknown>> = [];
+    const rating = hide ? ' nsfw:no' : profile.over18 ? ' nsfw:yes' : ' nsfw:no';
+
+    // 1. Deeper Reddit queries across multiple tag pairs, individual must-tags, and synonyms
+    const timeWin: TimeWindow = deepIdx % 2 === 0 ? 'all' : 'year';
+    const sortMode = deepIdx % 2 === 0 ? 'top' : 'new';
+    const asks: SearchAsk[] = [];
+    for (const q of plan.redditQueries.slice(0, 6)) {
+      asks.push({
+        q: `${q}${rating}`,
+        sort: sortMode,
+        t: timeWin,
+        subs: run.options.place === 'same' ? plan.redditSubs.slice(0, 5) : [],
+        nsfw: !hide,
+        limit: 80,
+      });
+    }
+    for (const q of plan.redditSpellings.slice(0, 2)) {
+      asks.push({
+        q: `${q}${rating}`,
+        sort: 'relevance',
+        t: 'all',
+        subs: [],
+        nsfw: !hide,
+        limit: 80,
+      });
+    }
+    if (asks.length > 0) {
+      tasks.push(apiClient.searchMany(asks, (_i, res) => res && take(res.posts)).catch(() => {}));
+    }
+
+    // 2. Deeper subreddit listings (top/all + top/year)
+    if (plan.redditSubs.length > 0) {
+      tasks.push(
+        apiClient
+          .fetchPosts({ subs: plan.redditSubs.slice(0, 6), sort: 'top', t: timeWin, limit: 40, softDeadlineMs: 2500 })
+          .then((res) => {
+            if (res.source !== 'seed') take(Object.values(res.postsBySub).flat());
+          })
+          .catch(() => {}),
+      );
+    }
+
+    // 3. Deeper RedGIFs queries (bounded to at most 3 calls to avoid 429)
+    if (!hide && (profile.over18 || run.seeds.some((s) => s.origin === 'redgifs' || s.video?.redgifsId))) {
+      const rgType = run.options.format === 'image' ? 'i' : run.options.format === 'video' ? 'g' : undefined;
+      const rgPage = Math.min(8, run.round + deepIdx + 2);
+      const rgBatch = plan.redgifsTags.slice(deepIdx * 2, deepIdx * 2 + 2);
+      const fallbackBatch = rgBatch.length > 0 ? rgBatch : plan.redgifsTags.slice(0, 2);
+      for (const tags of fallbackBatch) {
+        tasks.push(
+          apiClient
+            .searchRedgifs({ tags, order: plan.redgifsOrder, count: 40, page: rgPage, type: rgType })
+            .then((res) => take(res.items.map((item) => redgifsToPost(item, item.userName, native))))
+            .catch(() => {}),
+        );
+      }
+      if (plan.redgifsNiches[0]) {
+        tasks.push(
+          apiClient
+            .searchRedgifs({ niche: plan.redgifsNiches[0], order: plan.redgifsOrder, count: 40, page: rgPage, type: rgType })
+            .then((res) => take(res.items.map((item) => redgifsToPost(item, item.userName, native))))
+            .catch(() => {}),
+        );
+      }
+    }
+
+    // 4. Deeper Rule34 queries (try up to 3 distinct query combos + next page, verified progressively)
+    if (
+      !hide &&
+      isRule34Enabled() &&
+      pictureTaggingOn() &&
+      (profile.confirmedDrawnOr3D || run.seeds.some((s) => s.origin === 'rule34')) &&
+      plan.rule34Queries.length > 0
+    ) {
+      const hideAi = isRule34HideAiMade();
+      const pid = Math.min(10, run.round + deepIdx);
+      const querySlice = plan.rule34Queries.slice(0, 3);
+      tasks.push(
+        (async () => {
+          const collected: ReturnType<typeof rule34ToPost>[] = [];
+          const seenR34 = new Set<string>();
+          for (const qTags of querySlice) {
+            const res = await apiClient
+              .searchRule34({ tags: qTags, pid, limit: 30, hideAiMade: hideAi })
+              .catch(() => ({ items: [], pid, filteredCount: 0 }));
+            for (const item of res.items) {
+              const p = rule34ToPost(item);
+              if (!seenR34.has(p.fullName)) {
+                seenR34.add(p.fullName);
+                collected.push(p);
+              }
+            }
+          }
+          if (collected.length > 0) {
+            void verifySourcePostsProgressively(
+              collected,
+              (safePost) => take([safePost]),
+              () => isOnScreen(run) && runs.get(run.key) === run,
+            );
+          }
+        })(),
+      );
+    }
+
+    run.round += 1;
+    await Promise.all(tasks);
+
+    if (isOnScreen(run) && runs.get(run.key) === run) {
+      renderSimilarPool(
+        run,
+        taste,
+        targetCount,
+        {
+          deepSearching: false,
+          refining: false,
+          deepRounds: deepIdx + 1,
+          done: false,
+        },
+        !atTop(),
+      );
+      void matchLooks(run);
+    }
   };
 
   const steer = (post: RedditPost, direction: 'more' | 'less') => {
@@ -1247,6 +1426,7 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
     selectPreset,
     toggleTagRule,
     resetOptions,
+    searchDeeper,
     steer,
     fetchSimilarForReel,
   };

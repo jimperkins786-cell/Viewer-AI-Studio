@@ -42,9 +42,9 @@ import {
 } from '../core/defaultSorts';
 import { MEDIA_QUALITY_META } from '../core/mediaQuality';
 import { apiClient } from '../core/apiClient';
-import { lookStatus, onLookStatus, setLookMatching, type LookStatus } from '../core/lookMatcher';
-import { pictureModelsSupported } from '../core/pictureHelpers';
-import { onTagStatus, setPictureTagging, tagStatus, type TagStatus } from '../core/pictureTagger';
+import { deleteLookMatchingModel, lookStatus, onLookStatus, setLookMatching, type LookStatus } from '../core/lookMatcher';
+import { isModelCached, pictureModelsSupported } from '../core/pictureHelpers';
+import { deletePictureTaggingModels, onTagStatus, setPictureTagging, tagStatus, type TagStatus } from '../core/pictureTagger';
 import {
   isRule34Enabled,
   isRule34HideAiMade,
@@ -75,7 +75,7 @@ import {
 import { useViewerStore } from '../store/viewerStore';
 
 const LOOK_STATUS_TEXT: Record<LookStatus, string> = {
-  off: 'Compares thumbnails on this computer and moves pictures that look alike up in More like this. Downloads about 76 MB once. Turning it off deletes it.',
+  off: 'Compares thumbnails on this computer and moves pictures that look alike up in More like this. Downloads about 76 MB once. Turning it off keeps the file cached unless you delete it.',
   idle: 'On for this computer. Loads when you open More like this.',
   loading: 'Getting ready. The first time downloads about 76 MB.',
   ready: 'On for this computer, and ready.',
@@ -86,7 +86,7 @@ function tagStatusText(status: TagStatus): string {
   if (status.state === 'loading') return `Getting ready, ${status.percent}%. The first time downloads about 403 MB.`;
   if (status.state === 'on') return 'On for this computer. Loads for a moment when you open More like this on a post without tags or check new-source posts.';
   if (status.state === 'failed') return 'Could not start. Check your connection. It tries again when you open More like this.';
-  return 'Reads untagged adult posts (including drawn, 3D, comics, and video frames) on this computer and runs the visual safety check. Downloads about 403 MB once (WD ViT v3 + gore check). Turning it off deletes them.';
+  return 'Reads untagged adult posts (including drawn, 3D, comics, and video frames) on this computer and runs the visual safety check. Downloads about 403 MB once (WD ViT v3 + gore check). Turning it off keeps the files cached unless you delete them.';
 }
 
 /** Kept on this computer only, so these are not among the synced settings. */
@@ -105,12 +105,27 @@ function PictureModelSettings({ disabled }: { disabled: boolean }) {
   const taughtCount = useSyncExternalStore(onTaughtTagsChange, () => loadTaughtTags().length);
   const [r34Status, setR34Status] = useState<TaggedSourceStatus | null>(null);
   const [teachOpen, setTeachOpen] = useState(false);
+  const [looksCached, setLooksCached] = useState(false);
+  const [tagsCached, setTagsCached] = useState(false);
 
   const [idxCount, idxWithEmb, idxMax] = indexStats.split('|').map(Number);
 
   useEffect(() => {
     void personalIndex.hydrate();
   }, []);
+
+  useEffect(() => {
+    if (!pictureModelsSupported()) return;
+    let alive = true;
+    void Promise.all([isModelCached('looks'), isModelCached('tags')]).then(([l, t]) => {
+      if (!alive) return;
+      setLooksCached(l);
+      setTagsCached(t);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [looks, tags.state]);
 
   useEffect(() => {
     if (!taggedSourcesSupported()) return;
@@ -125,8 +140,32 @@ function PictureModelSettings({ disabled }: { disabled: boolean }) {
 
   if (!pictureModelsSupported()) return null;
   const rows = [
-    { id: 'match-by-looks', name: 'Match by looks in “More like this”', text: LOOK_STATUS_TEXT[looks], on: looks !== 'off', set: setLookMatching },
-    { id: 'tag-by-picture', name: 'Tag posts by their picture in “More like this”', text: tagStatusText(tags), on: tags.state !== 'off', set: setPictureTagging },
+    {
+      id: 'match-by-looks',
+      name: 'Match by looks in “More like this”',
+      text: LOOK_STATUS_TEXT[looks],
+      on: looks !== 'off',
+      cached: looksCached,
+      sizeLabel: '~76 MB',
+      set: (next: boolean) => setLookMatching(next),
+      clearFiles: async () => {
+        await deleteLookMatchingModel();
+        setLooksCached(false);
+      },
+    },
+    {
+      id: 'tag-by-picture',
+      name: 'Tag posts by their picture in “More like this”',
+      text: tagStatusText(tags),
+      on: tags.state !== 'off',
+      cached: tagsCached,
+      sizeLabel: '~403 MB',
+      set: (next: boolean) => setPictureTagging(next),
+      clearFiles: async () => {
+        await deletePictureTaggingModels();
+        setTagsCached(false);
+      },
+    },
   ];
 
   const r34MissingKey = r34Status !== null && !r34Status.configured;
@@ -138,23 +177,39 @@ function PictureModelSettings({ disabled }: { disabled: boolean }) {
 
   return (
     <>
-      {rows.map(({ id, name, text, on, set }) => (
-        <label key={id} className="flex items-center justify-between gap-3 p-2.5 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--border-subtle)' }}>
-          <span style={{ color: 'var(--text-primary)' }}>
-            {name}
-            <span className="block text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }} data-testid={`${id}-status`}>
-              {text}
+      {rows.map(({ id, name, text, on, cached, sizeLabel, set, clearFiles }) => (
+        <div key={id} className="p-2.5 rounded-lg border space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+          <label className="flex items-center justify-between gap-3 cursor-pointer">
+            <span style={{ color: 'var(--text-primary)' }}>
+              {name}
+              <span className="block text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }} data-testid={`${id}-status`}>
+                {text}
+              </span>
             </span>
-          </span>
-          <input
-            type="checkbox"
-            data-testid={`setting-${id}`}
-            checked={on}
-            disabled={disabled}
-            onChange={(e) => void set(e.target.checked)}
-            className="accent-[var(--accent)] shrink-0"
-          />
-        </label>
+            <input
+              type="checkbox"
+              data-testid={`setting-${id}`}
+              checked={on}
+              disabled={disabled}
+              onChange={(e) => void set(e.target.checked)}
+              className="accent-[var(--accent)] shrink-0"
+            />
+          </label>
+          {cached && (
+            <div className="flex items-center justify-between gap-2 pt-1.5 border-t text-[11px]" style={{ borderColor: 'var(--border-subtle)' }}>
+              <span style={{ color: 'var(--text-muted)' }}>Downloaded on this PC ({sizeLabel})</span>
+              <button
+                type="button"
+                data-testid={`delete-${id}-files-btn`}
+                onClick={() => void clearFiles()}
+                className="px-2 py-0.5 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: 'var(--border-strong)', color: '#FDA4AF' }}
+              >
+                Delete cached files
+              </button>
+            </div>
+          )}
+        </div>
       ))}
       {taggedSourcesSupported() && (
         <div className="space-y-2">

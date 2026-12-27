@@ -2153,6 +2153,7 @@ export interface ViewerStoreState {
   prepareSuggestions: (seed?: RedditPost | null) => void;
   refreshSuggestions: () => Promise<void>;
   loadMoreSuggestions: () => Promise<void>;
+  searchDeeperSuggestions: () => Promise<void>;
   deleteSavedFolder: (folderId: string) => void;
   togglePostInFolder: (folderId: string, fullName: string) => void;
   setActiveFolderId: (folderId: string | null) => void;
@@ -5931,6 +5932,7 @@ const store = create<ViewerStoreState>((set, get) => ({
     return suggestions.start(s.seed, true);
   },
   loadMoreSuggestions: () => suggestions.more(),
+  searchDeeperSuggestions: () => suggestions.searchDeeper(),
 
   deleteSavedFolder: (folderId) => {
     set((state) => ({

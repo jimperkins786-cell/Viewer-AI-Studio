@@ -21,6 +21,7 @@ import {
 import { allSafeWdTags, WD_UNDERAGE_INDICES } from './wdTagCatalog';
 import { isUnderageText, isLeakedText } from './contentSafety';
 import {
+  buildDeepSearchPlan,
   buildSearchPlan,
   DEFAULT_SUGGEST_OPTIONS,
   emptyFeedback,
@@ -240,5 +241,57 @@ describe('Phase 2: distinctive-first search plans, cross-platform synonyms, and 
     );
     assert.equal(ranked[0].post.id, 'r34_match');
     assert.ok(ranked[0].sharedTags.length >= 2);
+  });
+
+  it('supports relaxMustTags partial matching while ranking full matches first and enforcing avoid rules on niches', () => {
+    const seed = makePost('seed_1', {
+      subreddit: 'sex_comics',
+      title: 'Superhero comic',
+      redgifsTags: ['comic', 'superhero', 'blood'],
+      redgifsNiches: ['rough-sex', 'tiny-tits'],
+    });
+    const fullMatch = makePost('p_full', {
+      subreddit: 'sex_comics',
+      title: 'Superhero blood comic',
+      redgifsTags: ['comic', 'superhero', 'blood'],
+    });
+    const partialMatch = makePost('p_partial', {
+      subreddit: 'sex_comics',
+      title: 'Superhero comic page',
+      redgifsTags: ['comic', 'superhero'],
+    });
+    const avoidedNiche = makePost('p_avoided', {
+      subreddit: 'sex_comics',
+      title: 'Superhero blood comic',
+      redgifsTags: ['comic', 'superhero', 'blood'],
+      redgifsNiches: ['rough-sex'],
+    });
+
+    const profile = extractContentProfile(seed);
+    const strictOpts = {
+      ...DEFAULT_SUGGEST_OPTIONS,
+      tagRules: {
+        comic: 'must' as const,
+        superhero: 'must' as const,
+        blood: 'must' as const,
+        'rough-sex': 'avoid' as const,
+      },
+    };
+    const strictRanked = rankCandidates([partialMatch, avoidedNiche, fullMatch], profile, strictOpts, emptyFeedback(), new Set());
+    assert.deepEqual(strictRanked.map((r) => r.post.id), ['p_full']);
+
+    const relaxedRanked = rankCandidates(
+      [partialMatch, avoidedNiche, fullMatch],
+      profile,
+      { ...strictOpts, relaxMustTags: true },
+      emptyFeedback(),
+      new Set(),
+    );
+    // Full match ranks first, partial match is included, avoided niche stays strictly excluded!
+    assert.deepEqual(relaxedRanked.map((r) => r.post.id), ['p_full', 'p_partial']);
+
+    const deepPlan = buildDeepSearchPlan(profile, strictOpts);
+    assert.ok(deepPlan.redditQueries.length > buildSearchPlan(profile, strictOpts).redditQueries.length);
+    assert.ok(!deepPlan.redgifsNiches.includes('rough-sex'));
   });
 });

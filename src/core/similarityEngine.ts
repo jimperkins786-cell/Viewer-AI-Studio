@@ -9,7 +9,7 @@ import { containsLoosely, nearestWord, squash } from './fuzzy';
 import { dedupeNearDuplicates, DEFAULT_NEAR_DUPE_COSINE } from './nearDuplicate';
 import { spellings, stem } from './smartSearch';
 import { computeTagRarityWeight, recordRuntimeTagCounts } from './tagRarity';
-import { canonicalizeTag, toRedgifsTag, toRule34Tag } from './tagSynonyms';
+import { canonicalizeTag, expandTagSynonyms, toRedgifsTag, toRule34Tag } from './tagSynonyms';
 import { parseArtworkTitle } from './titleParser';
 import type { RedditPost, TagCategory } from './types';
 import { factsOfVideo, hasSound, videoLength } from './videoFacts';
@@ -45,6 +45,8 @@ export interface SuggestOptions {
   explore: number;
   /** Optional local taught tag ID used to sort/boost results already found. */
   taughtTagId?: string | null;
+  /** When true and 2+ must-have tags are set, allow posts matching at least 1 must-have tag (ranking full matches highest). */
+  relaxMustTags?: boolean;
 }
 
 export interface SuggestFeedback {
@@ -779,13 +781,25 @@ function matchesHardConstraints(
   const candText = normalizeTag(`${cand.title} ${cand.subreddit} ${cand.flairText || ''}`);
 
   // Must-have & avoid; tags that are only nice to have count in the score
+  const mustRules: string[] = [];
   for (const [rawTag, rule] of Object.entries(options.tagRules)) {
     const tag = normalizeTag(rawTag);
     if (!tag) continue;
     if (rule === 'like') continue;
     const found = hasTag(tag, candTagSet, candText, isTagFuzzy(options, tag));
     if (rule === 'avoid' && found) return false;
-    if (rule === 'must' && !found) return false;
+    if (rule === 'must') {
+      mustRules.push(tag);
+      if (!options.relaxMustTags && !found) return false;
+    }
+  }
+  if (options.relaxMustTags && mustRules.length >= 2) {
+    const anyMustMatched = mustRules.some((tag) =>
+      hasTag(tag, candTagSet, candText, isTagFuzzy(options, tag)),
+    );
+    if (!anyMustMatched) return false;
+  } else if (options.relaxMustTags && mustRules.length === 1) {
+    if (!hasTag(mustRules[0], candTagSet, candText, isTagFuzzy(options, mustRules[0]))) return false;
   }
 
   // Creator constraint
@@ -922,12 +936,23 @@ export function scoreCandidate(
   }
 
   // Tags the user would like to see pull harder than any single tag of the seed
+  const mustTagsList = Object.keys(options.tagRules).filter((t) => options.tagRules[t] === 'must').map(normalizeTag).filter(Boolean);
   const likedTags = Object.keys(options.tagRules).filter((t) => options.tagRules[t] === 'like').map(normalizeTag).filter(Boolean);
   const seedTagSet = new Set(Object.keys(seed.tagWeights));
   const loose = options.fuzzyTags !== false || Object.values(options.fuzzyByTag || {}).some(Boolean);
-  if (likedTags.length > 0 || loose) {
+  const matchedMustTags: string[] = [];
+  if (mustTagsList.length > 0 || likedTags.length > 0 || loose) {
     const own = new Set([...candProfile.tags, ...candProfile.niches, ...candProfile.subreddits]);
     const text = normalizeTag(`${cand.title} ${cand.subreddit} ${cand.flairText || ''}`);
+    if (options.relaxMustTags && mustTagsList.length >= 2) {
+      for (const tag of mustTagsList) {
+        if (hasTag(tag, own, text, isTagFuzzy(options, tag))) {
+          matchedMustTags.push(tag);
+          contentScore += 8.0;
+          if (!sharedTags.includes(tag)) sharedTags.unshift(tag);
+        }
+      }
+    }
     for (const tag of likedTags) {
       if (!hasTag(tag, own, text, isTagFuzzy(options, tag))) continue;
       contentScore += LIKED_TAG_PULL;
@@ -1025,6 +1050,11 @@ export function scoreCandidate(
 
   // Build an honest, specific reason
   const reasonParts: string[] = [];
+  if (options.relaxMustTags && mustTagsList.length >= 2 && matchedMustTags.length > 0) {
+    reasonParts.push(
+      `Matches ${matchedMustTags.length}/${mustTagsList.length} required (${matchedMustTags.slice(0, 3).join(', ')})`,
+    );
+  }
   if (sharedTags.length >= 2) {
     const topRare = [...sharedTags].sort((a, b) => tagRarityWeight(b) - tagRarityWeight(a)).slice(0, 3);
     reasonParts.push(`Shares ${sharedTags.length} tags (${topRare.join(', ')})`);
@@ -1294,7 +1324,11 @@ export function buildSearchPlan(
     pushR34([r34Series[0]]);
   }
 
-  const redgifsNiches = sanitizeSearchTerms(seed.niches.filter((n) => !avoidSet.has(n)), safeOpts).slice(0, 2);
+  const prioritizedNiches = [
+    ...seed.niches.filter((n) => options.tagRules[n] === 'must' || options.tagRules[n] === 'like'),
+    ...seed.niches.filter((n) => !avoidSet.has(n) && options.tagRules[n] !== 'must' && options.tagRules[n] !== 'like'),
+  ];
+  const redgifsNiches = sanitizeSearchTerms(Array.from(new Set(prioritizedNiches)), safeOpts).slice(0, 2);
 
   // Reddit search queries built from content tags (distinctive pair first, then looser single tag)
   const redditQueries: string[] = [];
@@ -1345,5 +1379,99 @@ export function buildSearchPlan(
     redditSubs,
     redditCreators,
     redgifsOrder,
+  };
+}
+
+/**
+ * Expanded query plan for "Search deeper" when a strict search returns few results.
+ * Fans out across individual must/liked tags, pairs, cross-platform synonyms, and wider Rule34/RedGIFs queries.
+ */
+export function buildDeepSearchPlan(
+  seed: ContentProfile,
+  options: SuggestOptions,
+  relatedSubs: string[] = [],
+): SearchPlan {
+  const base = buildSearchPlan(seed, options, relatedSubs);
+  const safeOpts = { confirmedDrawnOr3D: Boolean(seed.confirmedDrawnOr3D) };
+  const avoidSet = new Set(
+    Object.entries(options.tagRules)
+      .filter(([, rule]) => rule === 'avoid')
+      .map(([t]) => normalizeTag(t)),
+  );
+  const mustTags = sanitizeSearchTerms(
+    Object.entries(options.tagRules)
+      .filter(([, rule]) => rule === 'must')
+      .map(([t]) => normalizeTag(t)),
+    safeOpts,
+  );
+  const likedTags = sanitizeSearchTerms(
+    Object.entries(options.tagRules)
+      .filter(([, rule]) => rule === 'like')
+      .map(([t]) => normalizeTag(t)),
+    safeOpts,
+  );
+  const focusTags = Array.from(new Set([...mustTags, ...likedTags, ...seed.tags.filter((t) => !avoidSet.has(t))])).slice(0, 6);
+
+  const redditQueries = [...base.redditQueries];
+  const pushReddit = (q: string) => {
+    const clean = q.trim();
+    if (clean && !redditQueries.includes(clean)) redditQueries.push(clean);
+  };
+  // Add every pair of must/liked tags + individual must tags + synonym variants
+  for (let i = 0; i < focusTags.length; i += 1) {
+    for (let j = i + 1; j < Math.min(focusTags.length, 4); j += 1) {
+      pushReddit(`${focusTags[i]} ${focusTags[j]}`);
+    }
+  }
+  for (const tag of [...mustTags, ...likedTags]) {
+    pushReddit(tag);
+    for (const syn of expandTagSynonyms(tag)) {
+      if (syn !== tag && !avoidSet.has(syn) && !isUnsafeText(syn, safeOpts)) {
+        pushReddit(mustTags[0] && mustTags[0] !== tag ? `${syn} ${mustTags[0]}` : syn);
+        break;
+      }
+    }
+  }
+
+  // Wider Rule34 queries: also include single must tags and looser pairs
+  const rule34Queries = [...base.rule34Queries];
+  const pushR34 = (rawList: string[]) => {
+    const clean = Array.from(
+      new Set(
+        rawList
+          .filter((t) => t && !avoidSet.has(t))
+          .map(toRule34Tag)
+          .filter((t) => t && !isUnsafeText(t, { confirmedDrawnOr3D: true })),
+      ),
+    );
+    if (clean.length === 0) return;
+    const key = clean.join(' ');
+    if (!rule34Queries.some((q) => q.join(' ') === key)) rule34Queries.push(clean);
+  };
+  for (let i = 0; i < mustTags.length; i += 1) {
+    for (let j = i + 1; j < mustTags.length; j += 1) {
+      pushR34([mustTags[i], mustTags[j]]);
+    }
+    pushR34([mustTags[i]]);
+  }
+  for (const tag of likedTags) pushR34([tag]);
+
+  // Wider RedGIFs queries: add single must/liked tags & synonym translations
+  const redgifsTags = [...base.redgifsTags];
+  const pushRg = (pair: string[]) => {
+    const clean = Array.from(new Set(pair.map(toRedgifsTag).filter(Boolean)));
+    if (clean.length === 0) return;
+    const key = clean.join('|');
+    if (!redgifsTags.some((p) => p.join('|') === key)) redgifsTags.push(clean);
+  };
+  for (const tag of [...mustTags, ...likedTags]) {
+    pushRg([tag]);
+  }
+
+  return {
+    ...base,
+    redditQueries: redditQueries.slice(0, 8),
+    rule34Queries: rule34Queries.slice(0, 8),
+    redgifsTags: redgifsTags.slice(0, 6),
   };
 }

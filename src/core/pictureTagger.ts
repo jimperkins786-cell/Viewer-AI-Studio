@@ -3,7 +3,7 @@ import { lookPictureUrl } from './lookMatch';
 import { combineFrameEvaluations, type FrameEvaluation } from './mediaFrames';
 import { personalIndex } from './personalIndex';
 import { registerModelSlot, withExclusiveBigModel } from './pictureCoordinator';
-import { canUseGraphicsChip, deleteUnusedModels, modelIsOn, pictureModelsSupported, setModelOn, startModel } from './pictureHelpers';
+import { canUseGraphicsChip, deleteModelFiles, modelIsOn, pictureModelsSupported, setModelOn, startModel } from './pictureHelpers';
 import { MODELS, type ModelKind } from './pictureModels';
 import { extractWdUnderageScores, readWdTags, WD_UNDERAGE_THRESHOLD, type WdTaggingResult } from './pictureTags';
 import type { PictureReply, PictureRequest } from './pictureWorker';
@@ -305,8 +305,8 @@ export async function verifySourcePostsProgressively(
   }).catch(() => {});
 }
 
-/** Turning it on fetches the WD ViT v3 tagger (+ 24 MB gore helper) right away; turning it off deletes them. */
-export async function setPictureTagging(on: boolean): Promise<void> {
+/** Turning it on fetches the WD ViT v3 tagger (+ 24 MB gore helper) if not already cached; turning it off keeps cached files unless deleteFiles is set. */
+export async function setPictureTagging(on: boolean, opts?: { deleteFiles?: boolean }): Promise<void> {
   if (on && !pictureModelsSupported()) return;
   setModelOn('tags', on);
   setModelOn('gore', on);
@@ -323,5 +323,12 @@ export async function setPictureTagging(on: boolean): Promise<void> {
   stopWorkers();
   analysisByKey.clear();
   setStatus({ state: 'off' });
-  await deleteUnusedModels();
+  if (opts?.deleteFiles) {
+    await deleteModelFiles(['tags', 'gore']);
+  }
+}
+
+/** Turns off picture tagging and deletes its downloaded model files (~403 MB) from the browser cache. */
+export async function deletePictureTaggingModels(): Promise<void> {
+  await setPictureTagging(false, { deleteFiles: true });
 }

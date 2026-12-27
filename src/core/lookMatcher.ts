@@ -1,7 +1,7 @@
 import { closestLooks, lookPictureUrl } from './lookMatch';
 import { personalIndex } from './personalIndex';
 import { registerModelSlot, releaseOtherBigModels } from './pictureCoordinator';
-import { canUseGraphicsChip, deleteUnusedModels, modelIsOn, pictureModelsSupported, setModelOn, startModel } from './pictureHelpers';
+import { canUseGraphicsChip, deleteModelFiles, modelIsOn, pictureModelsSupported, setModelOn, startModel } from './pictureHelpers';
 import { MODELS } from './pictureModels';
 import type { PictureReply, PictureRequest } from './pictureWorker';
 import type { RedditPost } from './types';
@@ -111,7 +111,6 @@ function load(): Promise<boolean> {
       for (const { worker } of started) worker.terminate();
       return false;
     }
-    void deleteUnusedModels();
     onGraphicsChip = chip;
     helpers = started;
     for (const helper of started) listen(helper);
@@ -243,8 +242,8 @@ export async function compareLooks(seeds: RedditPost[], posts: RedditPost[]): Pr
   return out;
 }
 
-/** Turning it on fetches the model right away, turning it off deletes it again. */
-export async function setLookMatching(on: boolean): Promise<void> {
+/** Turning it on fetches the model if not already cached; turning it off keeps the cached file unless deleteFiles is set. */
+export async function setLookMatching(on: boolean, opts?: { deleteFiles?: boolean }): Promise<void> {
   if (on && !pictureModelsSupported()) return;
   setModelOn('looks', on);
   if (on) {
@@ -254,5 +253,12 @@ export async function setLookMatching(on: boolean): Promise<void> {
   stop();
   vectors.clear();
   setStatus('off');
-  await deleteUnusedModels();
+  if (opts?.deleteFiles) {
+    await deleteModelFiles(['looks']);
+  }
+}
+
+/** Turns off Match by looks and deletes its downloaded model files (~76 MB) from the browser cache. */
+export async function deleteLookMatchingModel(): Promise<void> {
+  await setLookMatching(false, { deleteFiles: true });
 }

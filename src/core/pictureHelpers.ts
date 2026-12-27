@@ -39,23 +39,53 @@ export function setModelOn(kind: ModelKind, on: boolean): void {
   }
 }
 
-/** Deletes the files of models that are off or no longer used. The engine stays while any model is on. */
-export async function deleteUnusedModels(): Promise<void> {
-  const on = (Object.keys(MODELS) as ModelKind[]).filter(modelIsOn);
+/** Checks whether the model files for `kind` are already stored in the browser cache. */
+export async function isModelCached(kind: ModelKind): Promise<boolean> {
   try {
-    if (on.length === 0) {
-      await caches.delete(MODEL_CACHE);
-      return;
-    }
+    if (typeof caches === 'undefined') return false;
+    const hasCache = await caches.has(MODEL_CACHE);
+    if (!hasCache) return false;
     const cache = await caches.open(MODEL_CACHE);
+    const needle = `/${MODELS[kind].id}/`;
     for (const { url } of await cache.keys()) {
-      if (new URL(url).host === 'huggingface.co' && !on.some((kind) => url.includes(`/${MODELS[kind].id}/`))) {
-        await cache.delete(url);
+      if (url.includes(needle)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** Deletes cached files for specific model kinds only. Removes the whole cache only when no models remain. */
+export async function deleteModelFiles(kinds: ModelKind[]): Promise<void> {
+  if (kinds.length === 0) return;
+  try {
+    if (typeof caches === 'undefined') return;
+    const hasCache = await caches.has(MODEL_CACHE);
+    if (!hasCache) return;
+    const cache = await caches.open(MODEL_CACHE);
+    const needles = kinds.map((k) => `/${MODELS[k].id}/`);
+    let remainingModelFiles = 0;
+    for (const req of await cache.keys()) {
+      const url = req.url;
+      if (needles.some((needle) => url.includes(needle))) {
+        await cache.delete(req);
+      } else if (new URL(url).host === 'huggingface.co') {
+        remainingModelFiles += 1;
       }
+    }
+    if (remainingModelFiles === 0) {
+      await caches.delete(MODEL_CACHE);
     }
   } catch {
     // They only take up space
   }
+}
+
+/** Deletes the files of models that are off or no longer used. The engine stays while any model is on. */
+export async function deleteUnusedModels(): Promise<void> {
+  const off = (Object.keys(MODELS) as ModelKind[]).filter((k) => !modelIsOn(k));
+  await deleteModelFiles(off);
 }
 
 /** A worker with the model loaded. */
