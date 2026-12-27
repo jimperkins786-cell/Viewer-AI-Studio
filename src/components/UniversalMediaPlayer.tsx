@@ -95,8 +95,11 @@ interface UniversalMediaPlayerProps {
   boxStyle?: React.CSSProperties;
   boxCrops?: boolean;
   boxStretches?: boolean;
+  /** True for foreground drawers (like CommentsDrawer) so it loads & plays immediately without fighting background feed cards. */
+  priority?: boolean;
   onAspect?: (aspect: number) => void;
   onSurfaceTap?: () => void;
+  onHoldBoostChange?: (active: boolean) => void;
   onOpenFullscreen?: () => void;
   onLoopComplete?: () => void;
   className?: string;
@@ -119,8 +122,10 @@ export function UniversalMediaPlayer({
   boxStyle,
   boxCrops = false,
   boxStretches = false,
+  priority = false,
   onAspect,
   onSurfaceTap,
+  onHoldBoostChange,
   onOpenFullscreen,
   onLoopComplete,
   className = '',
@@ -128,6 +133,7 @@ export function UniversalMediaPlayer({
   const {
     settings,
     reelContext,
+    activeCommentsPost,
     globalVideoMuted,
     duplicatedTabMuted,
     setGlobalVideoMuted,
@@ -150,6 +156,7 @@ export function UniversalMediaPlayer({
     time: 0,
     side: 'center',
   });
+  const lastClickToggledPlayRef = useRef(false);
 
   const activeQuality: MediaQuality = settings.mediaQuality || 'max';
   const qualityTargetMp4 = resolveVideoMp4ForQuality(video, activeQuality);
@@ -159,9 +166,10 @@ export function UniversalMediaPlayer({
   const initialNeedsResolve =
     !cachedDirectInit && needsAsyncMediaResolution(qualityTargetMp4, isNative);
 
-  const [nearView, setNearView] = useState(isFullscreen);
-  const [inView, setInView] = useState(isFullscreen);
-  const [isActiveWinner, setIsActiveWinner] = useState(isFullscreen);
+  const immediate = isFullscreen || priority;
+  const [nearView, setNearView] = useState(immediate);
+  const [inView, setInView] = useState(immediate);
+  const [isActiveWinner, setIsActiveWinner] = useState(immediate);
   const [resolvedMp4, setResolvedMp4] = useState<string | undefined>(
     cachedDirectInit || (initialNeedsResolve ? undefined : qualityTargetMp4),
   );
@@ -519,6 +527,10 @@ export function UniversalMediaPlayer({
         videoCoordinator.setFullscreenActive(false);
       };
     }
+    if (priority) {
+      setIsActiveWinner(true);
+      return;
+    }
     const el = containerRef.current;
     if (!el) return;
     const id = playerIdRef.current;
@@ -528,7 +540,7 @@ export function UniversalMediaPlayer({
     return () => {
       videoCoordinator.unregister(id);
     };
-  }, [isFullscreen]);
+  }, [isFullscreen, priority]);
 
   // Track native browser fullscreen changes
   useEffect(() => {
@@ -541,7 +553,7 @@ export function UniversalMediaPlayer({
 
   // Two-way IntersectionObserver virtualization: pre-warm 1400px ahead, release far-offscreen decoders >2600px away
   useEffect(() => {
-    if (isFullscreen) {
+    if (isFullscreen || priority) {
       setNearView(true);
       setInView(true);
       return;
@@ -578,7 +590,7 @@ export function UniversalMediaPlayer({
       leaveObs.disconnect();
       playObs.disconnect();
     };
-  }, [isFullscreen]);
+  }, [isFullscreen, priority]);
 
   // Apply mute, volume, and effective playback rate directly to video/audio elements
   useEffect(() => {
@@ -873,13 +885,14 @@ export function UniversalMediaPlayer({
   useEffect(() => {
     const vEl = videoRef.current;
     if (!vEl || failureInfo) return;
-    const backgroundPaused = !isFullscreen && Boolean(reelContext);
+    const backgroundPaused =
+      !isFullscreen && (priority ? Boolean(reelContext) : Boolean(reelContext) || Boolean(activeCommentsPost));
     const shouldPlay =
       nearView &&
       isActiveWinner &&
       !backgroundPaused &&
       !userPaused &&
-      (settings.autoplayVideos || isFullscreen);
+      (settings.autoplayVideos || isFullscreen || priority);
 
     if (shouldPlay) {
       attemptPlay();
@@ -888,7 +901,7 @@ export function UniversalMediaPlayer({
       audioRef.current?.pause();
       setPlaying(false);
     }
-  }, [nearView, isActiveWinner, isFullscreen, reelContext, settings.autoplayVideos, userPaused, attemptPlay, failureInfo]);
+  }, [nearView, isActiveWinner, isFullscreen, priority, reelContext, activeCommentsPost, settings.autoplayVideos, userPaused, attemptPlay, failureInfo]);
 
   // High-precision rAF A-B loop watcher (eliminates 250ms timeupdate lag)
   useEffect(() => {
@@ -1096,6 +1109,8 @@ export function UniversalMediaPlayer({
     holdTimerRef.current = window.setTimeout(() => {
       holdBoostActiveRef.current = true;
       setHoldBoosted(true);
+      hideControlsNow();
+      onHoldBoostChange?.(true);
     }, 420);
   };
 
@@ -1122,6 +1137,7 @@ export function UniversalMediaPlayer({
     }
     if (holdBoostActiveRef.current) {
       setHoldBoosted(false);
+      onHoldBoostChange?.(false);
       window.setTimeout(() => {
         holdBoostActiveRef.current = false;
       }, 60);
@@ -1145,13 +1161,10 @@ export function UniversalMediaPlayer({
       lastTapRef.current.side === side &&
       side !== 'center'
     ) {
-      // The first click of a mouse double-click already toggled playback; put it back.
-      if (
-        isFullscreen &&
-        lastPointerTypeRef.current === 'mouse' &&
-        settings.reelMouseReveal !== 'click'
-      ) {
+      // The first click of a mouse double-click already toggled playback; put it back so seeking never pauses a playing video.
+      if (lastClickToggledPlayRef.current) {
         togglePlay();
+        lastClickToggledPlayRef.current = false;
       }
       skipBy(side === 'left' ? -5 : 5);
       lastTapRef.current.time = 0;
@@ -1159,6 +1172,7 @@ export function UniversalMediaPlayer({
     }
 
     lastTapRef.current = { time: now, side };
+    lastClickToggledPlayRef.current = false;
 
     // In the reel a mouse reveals the controls just by moving, so a click is free to play/pause.
     if (
@@ -1170,6 +1184,7 @@ export function UniversalMediaPlayer({
       return;
     }
     if (isFullscreen && onSurfaceTap) {
+      lastClickToggledPlayRef.current = true;
       togglePlay();
       return;
     }
@@ -1190,6 +1205,7 @@ export function UniversalMediaPlayer({
     } else if (action === 'hide_overlay') {
       hideControlsNow();
     } else {
+      lastClickToggledPlayRef.current = true;
       togglePlay();
     }
   };
@@ -1610,10 +1626,11 @@ export function UniversalMediaPlayer({
   const playedPct = duration > 0 ? Math.min(100, (shownTime / duration) * 100) : 0;
   const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
   const overlayShown =
-    scrubbing ||
-    (externalControlsVisible !== undefined
-      ? externalControlsVisible
-      : controlsVisible || speedMenuOpen);
+    !holdBoosted &&
+    (scrubbing ||
+      (externalControlsVisible !== undefined
+        ? externalControlsVisible
+        : controlsVisible || speedMenuOpen));
   const effectiveVideoSrc = nearView && !useHls ? loopBlobUrl || resolvedMp4 : undefined;
 
   const mediaAspect =
@@ -1653,21 +1670,23 @@ export function UniversalMediaPlayer({
           vEl.currentTime = seekTarget;
           resumeTimeAfterQualityRef.current = null;
         }
-        const backgroundPaused = !isFullscreen && Boolean(reelContext);
-        if (isActiveWinner && !backgroundPaused && !userPaused && (settings.autoplayVideos || isFullscreen)) {
+        const backgroundPaused =
+          !isFullscreen && (priority ? Boolean(reelContext) : Boolean(reelContext) || Boolean(activeCommentsPost));
+        if (isActiveWinner && !backgroundPaused && !userPaused && (settings.autoplayVideos || isFullscreen || priority)) {
           attemptPlay();
         }
       }}
       onCanPlay={() => {
         setHasLoadedFrame(true);
         setBuffering(false);
-        const backgroundPaused = !isFullscreen && Boolean(reelContext);
+        const backgroundPaused =
+          !isFullscreen && (priority ? Boolean(reelContext) : Boolean(reelContext) || Boolean(activeCommentsPost));
         if (
           isActiveWinner &&
           !backgroundPaused &&
           !userPaused &&
           videoRef.current?.paused &&
-          (settings.autoplayVideos || isFullscreen)
+          (settings.autoplayVideos || isFullscreen || priority)
         ) {
           attemptPlay();
         }

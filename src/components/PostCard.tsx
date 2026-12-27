@@ -1741,13 +1741,15 @@ function PostCardInner({
         </div>
       ) : null}
 
-      {/* 3. Slim Action Footer (media-first proportions) */}
+      {/* 3. Slim Action Footer (media-first proportions; wraps & stays compact in autofit so icons never clip) */}
       <div
         data-testid="post-action-footer"
-        className="px-2 sm:px-4 md:px-5 py-1 sm:py-1.5 flex items-center justify-between gap-1 border-t"
+        className={`${
+          layoutMode === 'autofit' ? 'px-2 py-1' : 'px-2 sm:px-4 md:px-5 py-1 sm:py-1.5'
+        } flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 border-t`}
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex items-center gap-0.5 md:gap-1.5">
+        <div className="flex items-center flex-wrap gap-0.5 md:gap-1 min-w-0">
           {/* Upvote / Score / Downvote */}
           <div className="flex items-center">
             <button
@@ -1815,9 +1817,11 @@ function PostCardInner({
             style={{ color: post.saved ? 'var(--save)' : 'var(--text-secondary)' }}
           >
             <Bookmark className={`w-3.5 h-3.5 ${post.saved ? 'fill-current' : ''}`} />
-            <span className="hidden sm:inline text-xs font-medium">
-              {post.saved ? 'Saved' : 'Save'}
-            </span>
+            {layoutMode !== 'autofit' && (
+              <span className="hidden sm:inline text-xs font-medium">
+                {post.saved ? 'Saved' : 'Save'}
+              </span>
+            )}
           </button>
 
           {/* Share */}
@@ -1830,12 +1834,14 @@ function PostCardInner({
             style={{ color: 'var(--text-secondary)' }}
           >
             <Share2 className="w-3.5 h-3.5" />
-            <span className="hidden md:inline text-xs font-medium">Share</span>
+            {layoutMode !== 'autofit' && (
+              <span className="hidden md:inline text-xs font-medium">Share</span>
+            )}
           </button>
         </div>
 
         {/* Right Utilities + Overflow Menu */}
-        <div className="flex items-center gap-0.5 md:gap-1">
+        <div className="flex items-center gap-0.5 md:gap-1 shrink-0 ml-auto">
           {['image', 'gallery', 'video', 'gif', 'embed'].includes(post.mediaKind) && (
             <>
               {post.mediaKind !== 'embed' && (
@@ -1844,7 +1850,9 @@ function PostCardInner({
                   onClick={handleDownloadMedia}
                   aria-label="Download media"
                   title="Download original media"
-                  className="hidden sm:flex min-h-[30px] min-w-[30px] items-center justify-center rounded-lg hover:bg-[var(--bg-hover)]"
+                  className={`${
+                    layoutMode === 'autofit' ? 'flex' : 'hidden sm:flex'
+                  } min-h-[28px] min-w-[28px] md:min-h-[30px] md:min-w-[30px] items-center justify-center rounded-lg hover:bg-[var(--bg-hover)]`}
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <Download className="w-3.5 h-3.5" />

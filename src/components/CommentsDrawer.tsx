@@ -6,20 +6,31 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  Eye,
+  EyeOff,
+  FolderPlus,
+  Image as ImageIcon,
   Maximize2,
   MessageSquare,
   Minimize2,
+  MoreHorizontal,
   Pencil,
   Reply,
   Search,
   Send,
   Share2,
   Sparkles,
+  Tag,
   Trash2,
+  UserCheck,
+  UserPlus,
+  UserX,
+  VolumeX,
   X,
 } from 'lucide-react';
 import type { CommentNode, CommentSort, RedditPost } from '../core/types';
 import { apiClient } from '../core/apiClient';
+import { postMediaAspect, reservedVideo } from '../core/autoFit';
 import { formatRelativeAge } from '../core/ranking';
 import { filterSourceComments } from '../core/qolLogic';
 import { sharePostLink } from '../core/uiScale';
@@ -29,6 +40,7 @@ import { useKept } from '../store/kept';
 import { UniversalMediaPlayer } from './UniversalMediaPlayer';
 import { UniversalEmbedPlayer } from './UniversalEmbedPlayer';
 import { ProgressiveImage, preloadImageUrl } from './ProgressiveImage';
+import { FloatingMenu } from './FloatingMenu';
 import { AppLink } from './AppLink';
 import { subPath, userPath } from '../core/appLinks';
 
@@ -53,8 +65,21 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
     account,
     settings,
     userTags,
+    readPostIds,
+    savedFolders,
+    followedUsers,
     votePost,
     toggleSavePost,
+    toggleHidePost,
+    markPostRead,
+    openAddToFeedPicker,
+    togglePostInFolder,
+    toggleFollowUser,
+    toggleMuteUser,
+    muteSubreddit,
+    setUserTag,
+    openSuggestions,
+    prepareSuggestions,
     openSubreddit,
     openUserProfile,
     openReel,
@@ -65,6 +90,21 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
   } = useViewerStore();
 
   const { post } = useKept(entities[propPost.fullName] || propPost);
+  const isRead = readPostIds.has(post.id);
+  const isFollowingAuthor = Boolean(
+    post.author && followedUsers.some((u) => u.toLowerCase() === post.author.toLowerCase()),
+  );
+  const authorTag = post.author ? userTags[post.author.toLowerCase()] : undefined;
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [loadedVideoAspect, setLoadedVideoAspect] = useState<number | null>(null);
+  const videoAspect = postMediaAspect(post) || loadedVideoAspect;
+  const drawerVideoBox = reservedVideo(videoAspect, '60dvh');
+
+  useEffect(() => {
+    setLoadedVideoAspect(null);
+    setMenuOpen(false);
+  }, [post.id]);
 
   const [sort, setSort] = useState<CommentSort>('top');
   const [comments, setComments] = useState<CommentNode[]>([]);
@@ -667,6 +707,204 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            <div className="relative" ref={menuRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!menuOpen && !post.origin) prepareSuggestions(post);
+                  setMenuOpen((v) => !v);
+                }}
+                aria-label={`More actions for ${post.title}`}
+                aria-expanded={menuOpen}
+                data-testid="comments-post-menu-btn"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <MoreHorizontal className="w-4 h-4" />
+              </button>
+              {menuOpen && (
+                <FloatingMenu
+                  anchor={menuRef}
+                  width={224}
+                  onClose={() => setMenuOpen(false)}
+                  label={`Actions for ${post.title}`}
+                  origin={post.origin}
+                >
+                  {settings.enableMoreLikeThis !== false && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        if (!embedded) onClose();
+                        openSuggestions(post);
+                      }}
+                      className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>More like this</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      markPostRead(post.id, !isRead);
+                      setMenuOpen(false);
+                    }}
+                    className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>{isRead ? 'Mark as unread' : 'Mark as read'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleHidePost(post, true);
+                      setMenuOpen(false);
+                      if (!embedded) onClose();
+                    }}
+                    className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                  >
+                    <EyeOff className="w-3.5 h-3.5" />
+                    <span>Hide post on Reddit</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const direct =
+                        post.originalImageUrl ||
+                        post.video?.mp4Url ||
+                        post.gallery?.[0]?.originalUrl ||
+                        post.imageUrl ||
+                        post.url;
+                      if (direct && navigator.clipboard) {
+                        navigator.clipboard.writeText(direct).catch(() => {});
+                        pushToast({ message: 'Copied media URL to clipboard.', tone: 'info' });
+                      }
+                      setMenuOpen(false);
+                    }}
+                    className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    <span>Copy direct URL</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openAddToFeedPicker(post.subreddit);
+                      setMenuOpen(false);
+                    }}
+                    className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5" />
+                    <span className="truncate">Add r/{post.subreddit} to a feed…</span>
+                  </button>
+                  {!post.origin && settings.enableSavedFolders && savedFolders.some((f) => !f.rule) && (
+                    <div className="border-y my-1 py-1" style={{ borderColor: 'var(--border-subtle)' }}>
+                      <div
+                        className="px-3.5 py-1 text-[10px] font-semibold uppercase tracking-wider"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        Save to Folder
+                      </div>
+                      {savedFolders.filter((f) => !f.rule).slice(0, 12).map((folder) => {
+                        const inFolder = folder.postIds.includes(post.fullName);
+                        return (
+                          <button
+                            key={folder.id}
+                            type="button"
+                            onClick={() => {
+                              togglePostInFolder(folder.id, post.fullName);
+                              setMenuOpen(false);
+                            }}
+                            className="w-full px-3.5 py-1.5 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] text-left"
+                          >
+                            <span className="truncate">{folder.name}</span>
+                            {inFolder && (
+                              <span className="font-mono-tabular text-[10px]" style={{ color: 'var(--accent)' }}>
+                                Saved
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {post.author && post.author !== '[deleted]' && (
+                    <>
+                      {settings.enableFollowedCreators && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            toggleFollowUser(post.author);
+                            setMenuOpen(false);
+                          }}
+                          className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                        >
+                          {isFollowingAuthor ? (
+                            <UserCheck className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                          ) : (
+                            <UserPlus className="w-3.5 h-3.5" />
+                          )}
+                          <span className="truncate">
+                            {isFollowingAuthor ? `Unfollow u/${post.author}` : `Follow u/${post.author}`}
+                          </span>
+                        </button>
+                      )}
+                      {settings.enableUserTags && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const label = window.prompt(`Tag u/${post.author}:`, authorTag?.label || '');
+                            if (label !== null && label.trim()) {
+                              setUserTag(post.author, label.trim(), authorTag?.color || 'ember');
+                            }
+                            setMenuOpen(false);
+                          }}
+                          className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                        >
+                          <Tag className="w-3.5 h-3.5" />
+                          <span className="truncate">
+                            {authorTag ? `Edit tag (${authorTag.label})` : `Tag u/${post.author}`}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          toggleMuteUser(post.author);
+                          setMenuOpen(false);
+                        }}
+                        className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                      >
+                        <UserX className="w-3.5 h-3.5" />
+                        <span className="truncate">Mute u/${post.author}</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      muteSubreddit(post.subreddit);
+                      setMenuOpen(false);
+                    }}
+                    className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                  >
+                    <VolumeX className="w-3.5 h-3.5" />
+                    <span>Mute r/{post.subreddit}</span>
+                  </button>
+                  <a
+                    href={`https://www.reddit.com${post.permalink}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setMenuOpen(false)}
+                    className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--bg-hover)] text-left"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open on Reddit</span>
+                  </a>
+                </FloatingMenu>
+              )}
+            </div>
             <a
               href={`https://www.reddit.com${post.permalink}`}
               target="_blank"
@@ -717,11 +955,20 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
 
         {/* Inline Post Media Preview */}
         {post.video && (post.mediaKind === 'video' || post.mediaKind === 'gif') ? (
-          <div className="rounded-xl overflow-hidden" style={{ backgroundColor: 'var(--bg-stage)' }}>
+          <div
+            className="rounded-xl overflow-hidden flex justify-center"
+            style={{ backgroundColor: 'var(--bg-stage)' }}
+          >
             <UniversalMediaPlayer
               video={post.video}
+              post={post}
               title={post.title}
               sourceUrl={post.url}
+              priority
+              boxStyle={drawerVideoBox}
+              onAspect={(aspect) => {
+                if (!postMediaAspect(post)) setLoadedVideoAspect(aspect);
+              }}
               onOpenFullscreen={() => openReel([post], 0, post.title)}
             />
           </div>
@@ -877,7 +1124,14 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
         </form>
 
         {/* Comment Sort & Search Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        {/* Comments Sort, Search & Subtle Sticky Jump Controls */}
+        <div
+          className="sticky top-0 z-10 -mx-4 md:-mx-6 px-4 md:px-6 py-2 border-y flex flex-wrap items-center justify-between gap-2 backdrop-blur-md"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--bg-surface) 92%, transparent)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
           <div className="flex items-center gap-1 overflow-x-auto">
             {COMMENT_SORTS.map((cs) => (
               <button
@@ -895,7 +1149,45 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
             ))}
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {settings.enableCommentJumpFab && !loading && comments.length > 1 && (
+              <div
+                data-testid="comment-jump-dock"
+                className="inline-flex items-center rounded-md border overflow-hidden"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => jumpToComment('prev')}
+                  title="Previous top-level comment"
+                  aria-label="Previous top-level comment"
+                  className="px-1.5 py-1 flex items-center justify-center hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => jumpToComment('next')}
+                  title="Next top-level comment"
+                  aria-label="Next top-level comment"
+                  className="px-1.5 py-1 border-x flex items-center justify-center hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => jumpToComment('op')}
+                  title="Jump to next OP comment"
+                  aria-label="Jump to next OP comment"
+                  className="px-2 py-1 text-[10.5px] font-mono-tabular font-semibold hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  OP
+                </button>
+              </div>
+            )}
             {settings.enableSourceFinder && (
               <button
                 type="button"
@@ -1003,51 +1295,6 @@ export function CommentsDrawer({ post: propPost, onClose, embedded = false }: Co
           </div>
         )}
       </div>
-
-      {/* Apollo-Style Floating Comment Jump Dock */}
-      {settings.enableCommentJumpFab && !loading && comments.length > 1 && (
-        <div
-          data-testid="comment-jump-dock"
-          className={`absolute bottom-5 z-20 flex flex-col items-center gap-1 p-1 rounded-xl border shadow-lg backdrop-blur-md ${
-            settings.handedness === 'left' ? 'left-4' : 'right-4'
-          }`}
-          style={{
-            backgroundColor: 'color-mix(in srgb, var(--bg-elevated) 90%, transparent)',
-            borderColor: 'var(--border-strong)',
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => jumpToComment('prev')}
-            title="Previous top-level comment"
-            aria-label="Previous top-level comment"
-            className="w-9 h-9 rounded-lg flex items-center justify-center hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <ChevronUp className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => jumpToComment('next')}
-            title="Next top-level comment"
-            aria-label="Next top-level comment"
-            className="w-9 h-9 rounded-lg flex items-center justify-center hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            <ChevronDown className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => jumpToComment('op')}
-            title="Jump to next OP comment"
-            aria-label="Jump to next OP comment"
-            className="w-9 h-7 rounded-lg flex items-center justify-center text-[10px] font-mono-tabular font-bold hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--accent)' }}
-          >
-            OP
-          </button>
-        </div>
-      )}
       </div>
     </div>
   );
