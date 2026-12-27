@@ -1,13 +1,17 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   ChevronRight,
   Compass,
+  Image,
   Plus,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
   X,
 } from 'lucide-react';
+import { pictureModelsSupported } from '../core/pictureHelpers';
+import { onTagStatus, setPictureTagging, tagStatus } from '../core/pictureTagger';
+import { describePictureTagIndicator } from '../core/pictureTaggingUi';
 import {
   DEFAULT_SUGGEST_OPTIONS,
   isTagFuzzy,
@@ -228,18 +232,24 @@ function countNonDefaultOptions(o: SuggestOptions): number {
 export function SuggestControls() {
   const {
     suggest,
+    settings,
     applySuggestPreset,
     toggleSuggestTag,
     setSuggestTagRule,
     updateSuggestOptions,
     resetSuggestOptions,
     jumpSuggestionTrail,
+    refreshSuggestions,
   } = useViewerStore();
 
   const [moreOpen, setMoreOpen] = useState(false);
   const [addingTag, setAddingTag] = useState(false);
   const [newTagText, setNewTagText] = useState('');
+  const [confirmTagAction, setConfirmTagAction] = useState<'enable' | 'disable' | null>(null);
   const [isMobile, setIsMobile] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 768 : false));
+
+  const modelsSupported = pictureModelsSupported();
+  const pictureStatus = useSyncExternalStore(onTagStatus, tagStatus);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -271,6 +281,22 @@ export function SuggestControls() {
     Object.keys(options.fuzzyByTag || {}).length > 0 ||
     options.preset !== 'balanced' ||
     Math.abs(options.explore - DEFAULT_SUGGEST_OPTIONS.explore) > 0.04;
+
+  const pictureInfo = describePictureTagIndicator(pictureStatus, suggest.seeds, settings.nsfwMode);
+
+  const handleConfirmPictureTag = async () => {
+    const action = confirmTagAction;
+    setConfirmTagAction(null);
+    if (!action) return;
+    if (action === 'enable') {
+      await setPictureTagging(true);
+      if (tagStatus().state === 'on') {
+        void refreshSuggestions();
+      }
+    } else {
+      await setPictureTagging(false);
+    }
+  };
 
   const handleAddTag = (e: React.FormEvent) => {
     e.preventDefault();
@@ -566,6 +592,121 @@ export function SuggestControls() {
           </button>
         </div>
       </div>
+
+      {/* Picture-tagging status & switch (hidden where models aren't supported, e.g. Android) */}
+      {modelsSupported && (
+        <div
+          data-testid="suggest-picture-tagging"
+          className="pt-2 border-t space-y-2"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <Image className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+              <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Picture tagging:
+              </span>
+              <span
+                data-testid="suggest-picture-tag-status"
+                className="font-semibold"
+                style={{
+                  color:
+                    pictureInfo.tone === 'ok'
+                      ? '#34D399'
+                      : pictureInfo.tone === 'accent'
+                        ? 'var(--accent)'
+                        : pictureInfo.tone === 'error'
+                          ? '#FDA4AF'
+                          : 'var(--text-muted)',
+                }}
+              >
+                {pictureInfo.label}
+              </span>
+              {pictureInfo.eligibilityNote && (
+                <span
+                  data-testid="suggest-picture-tag-note"
+                  className="text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  · {pictureInfo.eligibilityNote}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={pictureInfo.checked}
+              aria-label="Tag posts by their picture"
+              data-testid="suggest-picture-tag-switch"
+              onClick={() => setConfirmTagAction(pictureInfo.checked ? 'disable' : 'enable')}
+              className="min-h-[28px] px-2.5 rounded-full border text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors shrink-0"
+              style={{
+                borderColor: pictureInfo.checked ? 'var(--accent)' : 'var(--border-strong)',
+                backgroundColor: pictureInfo.checked ? 'var(--accent-soft)' : 'transparent',
+                color: pictureInfo.checked ? 'var(--accent)' : 'var(--text-secondary)',
+              }}
+            >
+              <span
+                aria-hidden="true"
+                className="w-2 h-2 rounded-full"
+                style={{
+                  backgroundColor:
+                    pictureInfo.tone === 'ok'
+                      ? '#34D399'
+                      : pictureInfo.tone === 'accent'
+                        ? 'var(--accent)'
+                        : pictureInfo.tone === 'error'
+                          ? '#F43F5E'
+                          : 'var(--text-muted)',
+                }}
+              />
+              <span>{pictureInfo.checked ? 'On' : 'Off'}</span>
+            </button>
+          </div>
+
+          {confirmTagAction && (
+            <div
+              data-testid="suggest-picture-tag-confirm"
+              className="p-2.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <p className="leading-snug flex-1 min-w-[200px]">
+                {confirmTagAction === 'enable'
+                  ? 'Turn on picture tagging? Downloads about 370 MB the first time to read untagged adult posts on this device.'
+                  : 'Turn off picture tagging? This deletes the ~370 MB downloaded model from this device.'}
+              </p>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleConfirmPictureTag()}
+                  data-testid="suggest-picture-tag-confirm-yes"
+                  className="px-3 py-1 rounded-lg text-xs font-semibold"
+                  style={
+                    confirmTagAction === 'enable'
+                      ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
+                      : { backgroundColor: '#DC2626', color: '#FFFFFF' }
+                  }
+                >
+                  {confirmTagAction === 'enable' ? 'Download (~370 MB)' : 'Turn off & delete'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmTagAction(null)}
+                  data-testid="suggest-picture-tag-confirm-cancel"
+                  className="px-2.5 py-1 rounded-lg text-xs hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Desktop inline collapsible "More options" panel */}
       {moreOpen && !isMobile && (
