@@ -12,12 +12,13 @@ coverage/
 .reddit-user-session.json
 .reddit-*.json
 .viewer-*
-release/
+release/*
 .aistudio/
 android/local.properties
 *.keystore
 *.jks
 *.exe
 *.apk
+!release/Viewer-Android.apk
 *.zip
 public/assets/aistudio/

@@ -252,7 +252,7 @@ app.get('/api/posts', async (req, res) => {
     ? (req.query['t'] as TimeWindow)
     : 'week';
 
-  const limit = Math.min(100, Math.max(5, Number(req.query['limit'] || 40)));
+  const limit = Math.min(100, Math.max(5, Number(req.query['limit'] || 100)));
   const refresh = req.query['refresh'] === '1';
 
   let cursors: Record<string, string | null> = {};
@@ -276,6 +276,7 @@ app.get('/api/posts', async (req, res) => {
   const combined = req.query['combined'] === '1';
   const groupSize = Math.min(10, Math.max(1, Number(req.query['group']) || 1));
   const softDeadlineMs = Math.min(8000, Math.max(0, Number(req.query['deadline']) || 0));
+  const minArrivals = Math.min(40, Math.max(0, Number(req.query['minArrivals']) || 0));
 
   const result = await fetchMultiSubPosts({
     subs,
@@ -288,6 +289,7 @@ app.get('/api/posts', async (req, res) => {
     combined,
     groupSize,
     softDeadlineMs,
+    minArrivals,
   });
   res.json(result);
 });
@@ -1254,21 +1256,49 @@ app.post('/api/sync/stats', requireSafeOrigin, (req, res) => {
 // 5b. Native Android APK Download & Build Metadata
 // ============================================================
 
-const APK_FILE_PATH = path.resolve('release', 'Viewer-Android.apk');
 const APK_FILENAME = 'Viewer-Android.apk';
-let cachedApkMeta: { mtimeMs: number; sizeBytes: number; sha256: string; builtAt: string } | null =
-  null;
+const APK_CANDIDATES = [
+  path.resolve('release', APK_FILENAME),
+  path.join(process.env['VIEWER_EXE_OUT_DIR'] || '/tmp/viewer-release', APK_FILENAME),
+];
+let cachedApkMeta: {
+  filePath: string;
+  mtimeMs: number;
+  sizeBytes: number;
+  sha256: string;
+  builtAt: string;
+} | null = null;
+
+function findApkPath(): string | null {
+  for (const candidate of APK_CANDIDATES) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const stat = fs.statSync(candidate);
+        if (stat.isFile() && stat.size >= 1024) return candidate;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
 
 function readApkMetadata() {
   try {
-    if (!fs.existsSync(APK_FILE_PATH)) return null;
-    const stat = fs.statSync(APK_FILE_PATH);
-    if (!stat.isFile() || stat.size < 1024) return null;
-    if (cachedApkMeta && cachedApkMeta.mtimeMs === stat.mtimeMs && cachedApkMeta.sizeBytes === stat.size) {
+    const filePath = findApkPath();
+    if (!filePath) return null;
+    const stat = fs.statSync(filePath);
+    if (
+      cachedApkMeta &&
+      cachedApkMeta.filePath === filePath &&
+      cachedApkMeta.mtimeMs === stat.mtimeMs &&
+      cachedApkMeta.sizeBytes === stat.size
+    ) {
       return cachedApkMeta;
     }
-    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(APK_FILE_PATH)).digest('hex');
+    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
     cachedApkMeta = {
+      filePath,
       mtimeMs: stat.mtimeMs,
       sizeBytes: stat.size,
       sha256,
@@ -1304,7 +1334,7 @@ app.get([`/downloads/${APK_FILENAME}`, '/api/apk/download'], (_req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="${APK_FILENAME}"`);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
-  res.sendFile(APK_FILE_PATH);
+  res.sendFile(meta.filePath);
 });
 
 // ============================================================

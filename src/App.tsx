@@ -27,6 +27,7 @@ import { logError } from './core/errorLog';
 import { FilterPanel } from './components/FilterPanel';
 import { SearchResultsView } from './components/SearchResultsView';
 import { LibraryView } from './components/LibraryView';
+import { HistoryView } from './components/HistoryView';
 import { InboxView } from './components/InboxView';
 import { AccountSyncView } from './components/AccountSyncView';
 import { SettingsView } from './components/SettingsView';
@@ -543,6 +544,7 @@ function ViewerAppInner() {
             {section === 'creators' && <CreatorsFeedView />}
             {section === 'foryou' && <ForYouView />}
             {section === 'library' && <LibraryView />}
+            {section === 'history' && <HistoryView />}
             {section === 'stats' && <StatsWrappedView />}
             {section === 'inbox' && <InboxView />}
             {section === 'account' && <AccountSyncView />}

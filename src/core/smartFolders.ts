@@ -1,4 +1,11 @@
-import { hasActivePostFilter, matchesPostFilter, type PostFilterCriteria } from './postFilter';
+import {
+  MEDIA_TYPE_LABELS,
+  hasActivePostFilter,
+  matchesPostFilter,
+  normalizeMediaTypes,
+  toLegacyMediaFilter,
+  type PostFilterCriteria,
+} from './postFilter';
 import { normalizeSubKey } from './ranking';
 import type { LibraryTab, RedditPost, SmartFolderRule } from './types';
 import { hasSound, videoLength } from './videoFacts';
@@ -9,7 +16,12 @@ export function libraryTabsOf(rule: SmartFolderRule): Array<Extract<LibraryTab, 
 }
 
 const TYPE_NAMES: Record<string, string> = {
-  media: 'pictures and videos', images: 'images', galleries: 'galleries', video: 'videos', comics: 'comics', text: 'text posts',
+  media: 'pictures and videos',
+  images: 'images',
+  galleries: 'galleries',
+  video: 'videos',
+  comics: 'comics',
+  text: 'text posts',
 };
 
 /** Everything in the rule except what may need a lookup at RedGIFs. */
@@ -20,9 +32,11 @@ export function matchesKnownPartOfRule(post: RedditPost, rule: SmartFolderRule):
     includeWords: rule.words || '',
     excludeWords: rule.exclude || '',
     mediaFilter: rule.type || 'all',
+    mediaTypes: rule.types && rule.types.length > 0 ? rule.types : undefined,
     minScore: rule.minScore || 0,
     nsfwFilter: rule.nsfw || 'all',
     flairs: rule.flairs || [],
+    excludedFlairs: rule.excludedFlairs || [],
   });
 }
 
@@ -61,15 +75,18 @@ export function cleanRule(rule: SmartFolderRule): SmartFolderRule {
 
 export function ruleFromFilter(c: PostFilterCriteria, sub: string | null): SmartFolderRule | null {
   if (!hasActivePostFilter(c)) return null;
+  const types = normalizeMediaTypes(c.mediaTypes, c.mediaFilter);
   return cleanRule({
     from: 'saved',
     words: c.includeWords,
     exclude: c.excludeWords,
-    type: c.mediaFilter,
+    type: types.length > 0 ? toLegacyMediaFilter(types) : c.mediaFilter,
+    types: types.length > 0 ? types : undefined,
     minScore: c.minScore,
     sound: c.hasSoundOnly,
     nsfw: c.nsfwFilter,
     flairs: c.flairs ? [...c.flairs] : [],
+    excludedFlairs: c.excludedFlairs ? [...c.excludedFlairs] : [],
     subs: sub ? [sub] : [],
     ...(c.durationFilter === 'short' ? { maxSec: 15 } : {}),
     ...(c.durationFilter === 'medium' ? { minSec: 15, maxSec: 60 } : {}),
@@ -81,10 +98,16 @@ function seconds(n: number): string {
   return n >= 60 && n % 60 === 0 ? `${n / 60} min` : `${n} s`;
 }
 
-/** "Saved videos over 1 min with sound" */
+/** "Saved photos + GIFs over 1 min with sound" */
 export function describeRule(rule: SmartFolderRule): string {
   const from = rule.from === 'either' ? 'Saved or upvoted' : rule.from === 'upvoted' ? 'Upvoted' : 'Saved';
-  const parts = [`${from} ${rule.nsfw === 'only' ? 'NSFW ' : rule.nsfw === 'sfw' ? 'non-NSFW ' : ''}${TYPE_NAMES[rule.type || ''] || 'posts'}`];
+  const typeLabel =
+    rule.types && rule.types.length > 0
+      ? rule.types.map((t) => MEDIA_TYPE_LABELS[t].toLowerCase()).join(' + ')
+      : TYPE_NAMES[rule.type || ''] || 'posts';
+  const parts = [
+    `${from} ${rule.nsfw === 'only' ? 'NSFW ' : rule.nsfw === 'sfw' ? 'non-NSFW ' : ''}${typeLabel}`,
+  ];
   if (rule.minSec && rule.maxSec) parts.push(`${seconds(rule.minSec)} to ${seconds(rule.maxSec)} long`);
   else if (rule.minSec) parts.push(`over ${seconds(rule.minSec)}`);
   else if (rule.maxSec) parts.push(`under ${seconds(rule.maxSec)}`);
@@ -94,6 +117,7 @@ export function describeRule(rule: SmartFolderRule): string {
   if (rule.subs?.length) parts.push(`from ${rule.subs.map((s) => `r/${s}`).join(', ')}`);
   if (rule.authors?.length) parts.push(`by ${rule.authors.map((a) => `u/${a}`).join(', ')}`);
   if (rule.flairs?.length) parts.push(`tagged ${rule.flairs.join(', ')}`);
+  if (rule.excludedFlairs?.length) parts.push(`excluding ${rule.excludedFlairs.join(', ')}`);
   if (rule.minScore) parts.push(`with ${rule.minScore}+ points`);
   return parts.join(' ');
 }

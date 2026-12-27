@@ -19,7 +19,6 @@ import { apiClient } from '../core/apiClient';
 import { useViewerStore, type ReelContext } from '../store/viewerStore';
 import { normalizeSubKey } from '../core/ranking';
 import { formatNavEntryLabel } from '../core/navHistory';
-import { collectFlairs, flairKey } from '../core/flairs';
 import { buildFilterSupplementQuery } from '../core/postFilter';
 import { usePostFilter, usePublishFilterSource } from '../hooks/usePostFilter';
 import { extractRelatedSubreddits } from '../core/qolLogic';
@@ -32,6 +31,7 @@ import {
   type SubredditAbout,
 } from '../core/types';
 import { ActiveFilterLine } from './FilterPanel';
+import { FlairGroupedSections } from './FlairGroupedSections';
 import { PostCard } from './PostCard';
 import { CommentsDrawer } from './CommentsDrawer';
 import { QuickScrollScrubber } from './QuickScrollScrubber';
@@ -81,10 +81,7 @@ export function FeedView() {
   const {
     activeSubreddit,
     activeSubredditAbout,
-    activeFlairFilters,
-    setFlairFilters,
-    toggleFlairFilter,
-    subFlairs,
+    groupByFlair,
     loadSubFlairs,
     selectFeed,
     openSubreddit,
@@ -96,9 +93,23 @@ export function FeedView() {
     settings,
     loadingFeed,
     loadingMore,
+    feedRefreshing,
+    samplingAll,
     visibleCount,
     loadMorePosts,
     getRankedFeedPosts,
+    getActiveSubreddits,
+    postsBySub,
+    exhaustedSubs,
+    errorsBySub,
+    pendingSubs,
+    pendingNewCommunitiesCount,
+    backgroundSamplingPausedUntil,
+    sampleMoreCommunities,
+    sampleAllCommunities,
+    stopSamplingAll,
+    retryFailedCommunities,
+    applyPendingNewCommunities,
     openReel,
     toggleSubscribe,
     addSubToFeed,
@@ -113,11 +124,11 @@ export function FeedView() {
     setSection,
     activeCommentsPost,
     closeComments,
-    setFilterBarOpen,
     filterScanning,
     clearAllFilters,
     pumpFilteredPosts,
     reverseOrder,
+    exitReverseScroll,
     sortMode,
     algorithm,
     resetAlgorithmOrder,
@@ -379,14 +390,38 @@ export function FeedView() {
     return () => window.clearTimeout(timer);
   }, [activeSubreddit, loadingFeed, loadSubFlairs]);
 
-  // The flairs people use most, one tap away. The filter panel has the full list.
-  const availableFlairs = useMemo(() => {
-    if (!activeSubreddit) return [];
-    const all = subFlairs[activeSubreddit] || collectFlairs(rankedPosts);
-    const chosen = new Set(activeFlairFilters.map(flairKey));
-    return all.filter((f, i) => i < 8 || chosen.has(f.key));
-  }, [activeSubreddit, subFlairs, rankedPosts, activeFlairFilters]);
-  const chosenFlairs = new Set(activeFlairFilters.map(flairKey));
+  const activeFeedSubs = useMemo(
+    () => (activeSubreddit ? [activeSubreddit] : getActiveSubreddits()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeSubreddit, activeFeedId, feeds, account.subscribedSubs],
+  );
+
+  const { sampledSubsCount, emptySubsCount, failedSubsCount, checkedSubsCount } = useMemo(() => {
+    const activeSet = new Set(activeFeedSubs.map(normalizeSubKey).filter(Boolean));
+    const pendingSet = new Set(pendingSubs.map(normalizeSubKey));
+    let withPosts = 0;
+    let empty = 0;
+    let failed = 0;
+    for (const sub of activeSet) {
+      const count = postsBySub[sub]?.length || 0;
+      if (count > 0) {
+        withPosts += 1;
+      } else if (!pendingSet.has(sub)) {
+        if (errorsBySub[sub]) failed += 1;
+        else if (sub in postsBySub || exhaustedSubs.has(sub)) empty += 1;
+      }
+    }
+    const checked = Math.max(0, activeSet.size - pendingSubs.filter((s) => activeSet.has(normalizeSubKey(s))).length);
+    return {
+      sampledSubsCount: withPosts,
+      emptySubsCount: empty,
+      failedSubsCount: failed,
+      checkedSubsCount: checked,
+    };
+  }, [activeFeedSubs, postsBySub, pendingSubs, errorsBySub, exhaustedSubs]);
+  const totalSubsCount = activeFeedSubs.length;
+  const isRateLimitPaused =
+    backgroundSamplingPausedUntil !== null && backgroundSamplingPausedUntil > Date.now();
 
   const isJoined =
     activeSubreddit && account.subscribedSubs.includes(normalizeSubKey(activeSubreddit));
@@ -405,7 +440,7 @@ export function FeedView() {
     settings.layoutMode === 'gallery'
       ? 'max-w-[1380px] mx-auto px-3 md:px-6 py-4 space-y-4'
       : settings.layoutMode === 'autofit'
-        ? 'max-w-[1800px] mx-auto px-0 md:px-5 py-2 md:py-4 space-y-4'
+        ? 'w-full mx-auto px-0 py-2 md:py-3 space-y-4'
         : isBroadsheet
         ? 'max-w-[1100px] mx-auto px-4 md:px-8 py-5 space-y-6'
         : isShowcase
@@ -800,46 +835,6 @@ export function FeedView() {
             </button>
           </form>
 
-          {availableFlairs.length > 0 && (
-            <div className="flex items-center gap-1.5 flex-wrap pt-1">
-              <button
-                type="button"
-                onClick={() => setFlairFilters([])}
-                className="px-2.5 py-1 rounded-md text-xs font-medium"
-                style={{
-                  backgroundColor: activeFlairFilters.length === 0 ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                  color: activeFlairFilters.length === 0 ? 'var(--accent)' : 'var(--text-secondary)',
-                }}
-              >
-                All flairs
-              </button>
-              {availableFlairs.map((flair) => (
-                <button
-                  key={flair.key}
-                  type="button"
-                  aria-pressed={chosenFlairs.has(flair.key)}
-                  onClick={() => toggleFlairFilter(flair.raw)}
-                  className="px-2.5 py-1 rounded-md text-xs font-medium max-w-[200px] truncate"
-                  style={{
-                    backgroundColor: chosenFlairs.has(flair.key) ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                    color: chosenFlairs.has(flair.key) ? 'var(--accent)' : 'var(--text-secondary)',
-                  }}
-                >
-                  {flair.label}
-                </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => setFilterBarOpen(true)}
-                data-testid="more-flairs-btn"
-                className="px-2 py-1 rounded-md text-xs font-semibold hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--accent)' }}
-              >
-                More flairs
-              </button>
-            </div>
-          )}
-
           {/* Related Subreddits Discovery Strip */}
           {relatedSubs.length > 0 && (
             <div
@@ -870,33 +865,130 @@ export function FeedView() {
         </section>
       )}
 
-      {/* Quick Reset Order Bar for Take Turns & Random Pick */}
+      {/* Multi-Sub Sampling Status, Pending Communities Banner & Order Reset Strip */}
       {!activeSubreddit &&
-        (sortMode === 'best' || sortMode === 'top' || sortMode === 'hot' || sortMode === 'controversial') &&
-        (algorithm === 'round-robin' || algorithm === 'random') && (
+        (totalSubsCount > 1 ||
+          pendingNewCommunitiesCount > 0 ||
+          algorithm === 'round-robin' ||
+          algorithm === 'random') && (
           <div
             data-testid="algo-reset-strip"
-            className="px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-xs"
+            className="px-3 py-1.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
               color: 'var(--text-secondary)',
             }}
           >
-            <span className="truncate">
+            <div className="flex items-center flex-wrap gap-x-2 gap-y-1 min-w-0">
               <strong style={{ color: 'var(--text-primary)' }}>{ALGORITHM_META[algorithm].label}</strong>
-              {' · '}order saved until reset
-            </span>
-            <button
-              type="button"
-              data-testid="feed-reset-algo-btn"
-              onClick={() => resetAlgorithmOrder()}
-              className="px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 hover:bg-[var(--bg-hover)] shrink-0"
-              style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Reset order</span>
-            </button>
+              {totalSubsCount > 1 && (
+                <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {samplingAll && pendingSubs.length > 0
+                    ? `Sampling ${checkedSubsCount} / ${totalSubsCount} communities…`
+                    : `${sampledSubsCount} of ${totalSubsCount} communities`}
+                  {!samplingAll && emptySubsCount > 0 ? ` · ${emptySubsCount} empty` : ''}
+                  {!samplingAll && failedSubsCount > 0 ? ` · ${failedSubsCount} unavailable` : ''}
+                </span>
+              )}
+              {(algorithm === 'round-robin' || algorithm === 'random') && (
+                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  · order locked until reset
+                </span>
+              )}
+              {isRateLimitPaused && (
+                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  · pausing briefly for Reddit rate limit
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+              {pendingNewCommunitiesCount > 0 && (
+                <button
+                  type="button"
+                  data-testid="apply-new-communities-btn"
+                  onClick={() => applyPendingNewCommunities()}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1"
+                  style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>
+                    +{pendingNewCommunitiesCount}{' '}
+                    {pendingNewCommunitiesCount === 1 ? 'community' : 'communities'} ready · Refresh order
+                  </span>
+                </button>
+              )}
+
+              {samplingAll && pendingSubs.length > 0 ? (
+                <button
+                  type="button"
+                  data-testid="feed-stop-sampling-btn"
+                  onClick={() => stopSamplingAll()}
+                  className="px-2.5 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                >
+                  <RefreshCw className="w-3 h-3 animate-spin" style={{ color: 'var(--accent)' }} />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                pendingSubs.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="feed-sample-all-btn"
+                      disabled={feedRefreshing}
+                      onClick={() => void sampleAllCommunities()}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 disabled:opacity-50"
+                      style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+                    >
+                      <RefreshCw className={`w-3 h-3 ${feedRefreshing ? 'animate-spin' : ''}`} />
+                      <span>Sample all ({pendingSubs.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="feed-sample-more-btn"
+                      disabled={feedRefreshing}
+                      onClick={() => void sampleMoreCommunities()}
+                      className="px-2.5 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    >
+                      <span>+24</span>
+                    </button>
+                  </>
+                )
+              )}
+
+              {!samplingAll && failedSubsCount > 0 && (
+                <button
+                  type="button"
+                  data-testid="feed-retry-failed-btn"
+                  onClick={() => void retryFailedCommunities()}
+                  className="px-2.5 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Retry {failedSubsCount}</span>
+                </button>
+              )}
+
+              {(sortMode === 'best' ||
+                sortMode === 'top' ||
+                sortMode === 'hot' ||
+                sortMode === 'controversial') &&
+                (algorithm === 'round-robin' || algorithm === 'random') && (
+                  <button
+                    type="button"
+                    data-testid="feed-reset-algo-btn"
+                    onClick={() => resetAlgorithmOrder()}
+                    className="px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 hover:bg-[var(--bg-hover)] shrink-0"
+                    style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Reset order</span>
+                  </button>
+                )}
+            </div>
           </div>
         )}
 
@@ -943,20 +1035,35 @@ export function FeedView() {
 
       {/* Top Autoload Trigger & Control when Reverse Scroll is Active (scroll up loads earlier/lower posts seamlessly) */}
       {reverseOrder && visiblePosts.length > 0 && (
-        <div className="flex items-center justify-between gap-2 pb-1">
+        <div
+          className="px-3 py-2 rounded-xl border flex flex-wrap items-center justify-between gap-2"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
           <div ref={autoloadSentinelRef} className="sr-only" aria-hidden="true" />
           <span className="text-[11px] font-mono-tabular" style={{ color: 'var(--text-muted)' }}>
-            Reverse order · scroll down toward #1, scroll up for more
+            Backwards scroll · scroll down toward #1, scroll up for more
           </span>
-          <button
-            type="button"
-            onClick={() => void loadMorePosts()}
-            disabled={loadingMore || filterScanning}
-            className="px-3 py-1 rounded-lg border text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
-            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-          >
-            {loadingMore ? 'Loading...' : 'Load earlier'}
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void loadMorePosts()}
+              disabled={loadingMore || filterScanning}
+              className="px-2.5 py-1 rounded-lg border text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+            >
+              {loadingMore ? 'Loading...' : 'Load earlier'}
+            </button>
+            <button
+              type="button"
+              data-testid="feed-exit-reverse-btn"
+              onClick={exitReverseScroll}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1"
+              style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Exit backwards scroll</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -1012,6 +1119,36 @@ export function FeedView() {
             </div>
           )}
         </div>
+      ) : groupByFlair ? (
+        <FlairGroupedSections
+          posts={visiblePosts}
+          renderGroupPosts={(groupPosts) => (
+            <div
+              className={rowsClass}
+              style={
+                settings.layoutMode === 'compact'
+                  ? { borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }
+                  : undefined
+              }
+            >
+              {groupPosts.map((post) => {
+                const idxInRanked = rankedPosts.findIndex((p) => p.fullName === post.fullName);
+                const resolvedIdx = idxInRanked >= 0 ? idxInRanked : 0;
+                return (
+                  <FeedRow
+                    key={post.fullName}
+                    post={post}
+                    index={resolvedIdx}
+                    layoutMode={rowLayout}
+                    isLead={false}
+                    isSelected={isSplitDesktop && activeCommentsPost?.fullName === post.fullName}
+                    onOpen={openReelAt}
+                  />
+                );
+              })}
+            </div>
+          )}
+        />
       ) : (
         <div
           className={rowsClass}
@@ -1076,7 +1213,12 @@ export function FeedView() {
           hasMore
           onLoadMore={loadMorePosts}
           onEnsureVisibleIndex={(idx) => {
-            if (idx >= visibleCount) {
+            if (reverseOrder) {
+              const needed = rankedPosts.length - idx + 8;
+              if (needed > visibleCount) {
+                useViewerStore.setState({ visibleCount: Math.min(rankedPosts.length, needed) });
+              }
+            } else if (idx >= visibleCount) {
               useViewerStore.setState({ visibleCount: Math.max(visibleCount, idx + 8) });
             }
           }}

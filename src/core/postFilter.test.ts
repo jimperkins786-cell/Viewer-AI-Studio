@@ -4,9 +4,13 @@ import {
   buildFilterSupplementQuery,
   hasActivePostFilter,
   isComicPost,
+  isVisualMediaPreset,
   mapFeedSortToSearchSort,
+  matchesMediaTypes,
   matchesPostFilter,
   parseKeywordQuery,
+  toggleMediaTypeToken,
+  VISUAL_MEDIA_TYPES,
 } from './postFilter';
 import type { RedditPost } from './types';
 
@@ -101,4 +105,48 @@ test('hasActivePostFilter, buildFilterSupplementQuery, and mapFeedSortToSearchSo
   assert.equal(mapFeedSortToSearchSort('new'), 'new');
   assert.equal(mapFeedSortToSearchSort('top'), 'top');
   assert.equal(mapFeedSortToSearchSort('hot'), 'hot');
+});
+
+test('combinable multi-media types filter gifs + photos + videos independently and accurately', () => {
+  const photo = makePost({ mediaKind: 'image' });
+  const gif = makePost({ mediaKind: 'gif' });
+  const silentMp4Gif = makePost({ mediaKind: 'video', video: { isGif: true, hasAudio: false } as any });
+  const video = makePost({ mediaKind: 'video', video: { isGif: false, hasAudio: true } as any });
+  const gallery = makePost({ mediaKind: 'gallery' });
+  const text = makePost({ mediaKind: 'self' });
+
+  const combo = ['gifs', 'photos', 'videos'] as const;
+  assert.equal(matchesMediaTypes(photo, combo), true);
+  assert.equal(matchesMediaTypes(gif, combo), true);
+  assert.equal(matchesMediaTypes(silentMp4Gif, combo), true);
+  assert.equal(matchesMediaTypes(video, combo), true);
+  assert.equal(matchesMediaTypes(gallery, combo), false);
+  assert.equal(matchesMediaTypes(text, combo), false);
+
+  // GIFs-only should match animated GIFs & silent GIF-videos, not sound videos
+  assert.equal(matchesMediaTypes(gif, ['gifs']), true);
+  assert.equal(matchesMediaTypes(silentMp4Gif, ['gifs']), true);
+  assert.equal(matchesMediaTypes(video, ['gifs']), false);
+
+  // Toggling all 6 tokens collapses back to [] ("All")
+  let tokens = toggleMediaTypeToken([], 'photos');
+  tokens = toggleMediaTypeToken(tokens, 'gifs');
+  assert.deepEqual(tokens, ['photos', 'gifs']);
+  assert.equal(isVisualMediaPreset(VISUAL_MEDIA_TYPES), true);
+  assert.equal(isVisualMediaPreset(['photos', 'gifs']), false);
+});
+
+test('excludedFlairs hides posts with excluded flairs even when other filters match', () => {
+  const meme = makePost({ flairText: ':lol: Meme' });
+  const art = makePost({ flairText: 'Fan Art' });
+  const criteria = {
+    includeWords: '',
+    excludeWords: '',
+    mediaFilter: 'all' as const,
+    minScore: 0,
+    excludedFlairs: ['Meme'],
+  };
+  assert.equal(hasActivePostFilter(criteria), true);
+  assert.equal(matchesPostFilter(meme, criteria), false);
+  assert.equal(matchesPostFilter(art, criteria), true);
 });

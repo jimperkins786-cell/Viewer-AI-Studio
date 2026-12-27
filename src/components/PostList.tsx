@@ -5,6 +5,7 @@ import type { RankedPost, RedditPost } from '../core/types';
 import { useViewerStore } from '../store/viewerStore';
 import { PostCard } from './PostCard';
 import { QuickScrollScrubber } from './QuickScrollScrubber';
+import { FlairGroupedSections } from './FlairGroupedSections';
 
 const STEP = 24;
 /** How far each list was opened up, so coming back (or undo) finds the same height. */
@@ -28,7 +29,7 @@ interface PostListProps {
 
 /** The one list all pages with posts use: any layout, and only as many cards as have been scrolled to. */
 export function PostList({ posts, title, listKey, grid, note, isNew, hasMore = false, loadingMore = false, onLoadMore, scrubber }: PostListProps) {
-  const { settings, openReel, reverseOrder, pendingScrollAnchor } = useViewerStore();
+  const { settings, openReel, reverseOrder, pendingScrollAnchor, groupByFlair } = useViewerStore();
   const [visible, setVisible] = useState(() => opened.get(listKey) || STEP);
 
   useEffect(() => {
@@ -77,34 +78,49 @@ export function PostList({ posts, title, listKey, grid, note, isNew, hasMore = f
           ? 'rounded-xl border overflow-hidden border-[var(--border-subtle)]'
           : 'space-y-4';
 
+  const indexByFullName = new Map<string, number>();
+  posts.forEach((p, idx) => indexByFullName.set(p.fullName, idx));
+
+  const renderCards = (items: Array<RedditPost | RankedPost>, allowLead: boolean) => (
+    <div className={box}>
+      {items.map((post, idx) => {
+        const postIdx = indexByFullName.get(post.fullName) ?? offset + idx;
+        const above = note?.(post, postIdx);
+        const lead = allowLead && layout === 'broadsheet' && idx === 0 && !reverseOrder;
+        return (
+          <div key={post.fullName} data-feed-post-index={postIdx} className={`viewer-feed-item relative min-w-0 ${lead ? 'md:col-span-2' : ''}`}>
+            {above}
+            {isNew?.(post) && (
+              <span
+                data-testid="new-mark"
+                className="absolute -top-2 left-3 z-10 px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold pointer-events-none"
+                style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+              >
+                New
+              </span>
+            )}
+            <PostCard
+              post={post}
+              layoutMode={layout}
+              isLead={lead}
+              onOpenReel={(slideIdx, vm) => openReel(posts, postIdx, title, slideIdx, vm)}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+
   return (
     <>
-      <div className={box}>
-        {shown.map((post, idx) => {
-          const above = note?.(post, offset + idx);
-          const lead = layout === 'broadsheet' && idx === 0 && !reverseOrder;
-          return (
-            <div key={post.fullName} data-feed-post-index={offset + idx} className={`viewer-feed-item relative min-w-0 ${lead ? 'md:col-span-2' : ''}`}>
-              {above}
-              {isNew?.(post) && (
-                <span
-                  data-testid="new-mark"
-                  className="absolute -top-2 left-3 z-10 px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold pointer-events-none"
-                  style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
-                >
-                  New
-                </span>
-              )}
-              <PostCard
-                post={post}
-                layoutMode={layout}
-                isLead={lead}
-                onOpenReel={(slideIdx, vm) => openReel(posts, offset + idx, title, slideIdx, vm)}
-              />
-            </div>
-          );
-        })}
-      </div>
+      {groupByFlair && shown.length > 0 ? (
+        <FlairGroupedSections
+          posts={shown}
+          renderGroupPosts={(groupPosts) => renderCards(groupPosts, false)}
+        />
+      ) : (
+        renderCards(shown, true)
+      )}
 
       {(more || hasMore) && (
         <div className="pt-1 pb-6">
@@ -138,7 +154,7 @@ export function PostList({ posts, title, listKey, grid, note, isNew, hasMore = f
 export function pageWidth(layout: string, grid = false): string {
   if (grid || layout === 'gallery') return 'max-w-[1380px]';
   if (layout === 'broadsheet') return 'max-w-[1100px]';
-  if (layout === 'autofit') return 'max-w-[1800px]';
+  if (layout === 'autofit') return 'w-full';
   if (layout === 'showcase') return 'max-w-[700px]';
   return 'max-w-[820px]';
 }

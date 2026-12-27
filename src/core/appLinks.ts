@@ -5,6 +5,7 @@ export type LinkableSection = Exclude<AppSection, 'feed' | 'user' | 'search'>;
 const LINKABLE_SECTIONS: ReadonlySet<string> = new Set<LinkableSection>([
   'foryou',
   'library',
+  'history',
   'inbox',
   'creators',
   'stats',

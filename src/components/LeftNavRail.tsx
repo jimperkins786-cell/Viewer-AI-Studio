@@ -8,6 +8,7 @@ import {
   Flame,
   FolderPlus,
   Hash,
+  History,
   Home,
   Inbox,
   Layers,
@@ -101,7 +102,19 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
     openSavedMix,
     deleteSavedMix,
     suggest,
+    historyArchive,
   } = useViewerStore();
+  const historyTotalCount = useMemo(
+    () =>
+      Object.keys(historyArchive.posts).length +
+      Object.keys(historyArchive.media).length +
+      Object.keys(historyArchive.subreddits).length +
+      Object.keys(historyArchive.users).length +
+      Object.keys(historyArchive.searches).length +
+      Object.keys(historyArchive.comments).length +
+      Object.keys(historyArchive.feeds).length,
+    [historyArchive],
+  );
   const savedSearches = settings.savedSearches || [];
   const savedMixes = settings.savedMixes || [];
   const news = useMemo(
@@ -337,6 +350,30 @@ export function LeftNavRail({ isMobileSheet = false, onCloseMobile }: LeftNavRai
               <Bookmark className="w-4 h-4 shrink-0" />
               <span className="truncate">Library</span>
             </span>
+          </AppLink>
+
+          <AppLink
+            to={sectionPath('history')}
+            onClick={() => {
+              setSection('history');
+              onCloseMobile?.();
+            }}
+            data-testid="nav-history"
+            className={navItemClass(section === 'history')}
+            style={{
+              backgroundColor: section === 'history' ? 'var(--accent-soft)' : 'transparent',
+              color: section === 'history' ? 'var(--accent)' : 'var(--text-primary)',
+            }}
+          >
+            <span className="flex items-center gap-2.5 truncate">
+              <History className="w-4 h-4 shrink-0" />
+              <span className="truncate">History</span>
+            </span>
+            {historyTotalCount > 0 && (
+              <span className="font-mono-tabular text-xs" style={{ color: 'var(--text-muted)' }}>
+                {historyTotalCount > 999 ? `${(historyTotalCount / 1000).toFixed(1)}k` : historyTotalCount}
+              </span>
+            )}
           </AppLink>
 
           <AppLink

@@ -1,19 +1,22 @@
 import React, { useState } from 'react';
+import { Check } from 'lucide-react';
+import {
+  ALL_MEDIA_TYPES,
+  MEDIA_TYPE_LABELS,
+  VISUAL_MEDIA_TYPES,
+  isVisualMediaPreset,
+  normalizeMediaTypes,
+  toLegacyMediaFilter,
+  toggleMediaTypeToken,
+} from '../core/postFilter';
 import { describeRule, isEmptyRule } from '../core/smartFolders';
-import type { MediaFilter, SavedFolder, SmartFolderRule } from '../core/types';
+import type { MediaTypeToken, SavedFolder, SmartFolderRule } from '../core/types';
 import { useViewerStore } from '../store/viewerStore';
 
 const FROM: Array<{ id: SmartFolderRule['from']; label: string }> = [
   { id: 'saved', label: 'Saved' },
   { id: 'upvoted', label: 'Upvoted' },
   { id: 'either', label: 'Both' },
-];
-const TYPES: Array<{ id: MediaFilter; label: string }> = [
-  { id: 'all', label: 'Anything' },
-  { id: 'video', label: 'Videos' },
-  { id: 'images', label: 'Images' },
-  { id: 'galleries', label: 'Galleries' },
-  { id: 'comics', label: 'Comics' },
 ];
 const LENGTHS: Array<{ label: string; minSec?: number; maxSec?: number }> = [
   { label: 'Any length' },
@@ -31,7 +34,7 @@ function Pick({ on, onClick, children }: { on: boolean; onClick: () => void; chi
       type="button"
       aria-pressed={on}
       onClick={onClick}
-      className="min-h-[34px] md:min-h-[30px] px-2.5 rounded-lg border text-xs font-medium"
+      className="min-h-[34px] md:min-h-[30px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1"
       style={{
         borderColor: on ? 'var(--accent)' : 'var(--border-subtle)',
         backgroundColor: on ? 'var(--accent-soft)' : 'transparent',
@@ -57,12 +60,33 @@ export function FolderForm({ folder, onDone }: { folder?: SavedFolder; onDone: (
   const { createSavedFolder, updateSavedFolder } = useViewerStore();
   const [name, setName] = useState(folder?.name || '');
   const [smart, setSmart] = useState(Boolean(folder?.rule));
-  const [rule, setRule] = useState<SmartFolderRule>(folder?.rule || { from: 'saved' });
+  const [rule, setRule] = useState<SmartFolderRule>(() => {
+    const base = folder?.rule || { from: 'saved' as const };
+    const types = normalizeMediaTypes(base.types, base.type);
+    return { ...base, types };
+  });
   const patch = (p: Partial<SmartFolderRule>) => setRule((r) => ({ ...r, ...p }));
   const list = (text: string, prefix: RegExp) => text.split(/[\s,]+/).map((x) => x.replace(prefix, '')).filter(Boolean);
+  const flairList = (text: string) => text.split(/,/).map((x) => x.trim()).filter(Boolean);
   const [subs, setSubs] = useState((folder?.rule?.subs || []).join(', '));
   const [authors, setAuthors] = useState((folder?.rule?.authors || []).join(', '));
-  const full: SmartFolderRule = { ...rule, subs: list(subs, /^\/?r\//i), authors: list(authors, /^\/?u\//i) };
+  const [flairsText, setFlairsText] = useState((folder?.rule?.flairs || []).join(', '));
+  const [excludedFlairsText, setExcludedFlairsText] = useState((folder?.rule?.excludedFlairs || []).join(', '));
+
+  const activeTypes: MediaTypeToken[] = normalizeMediaTypes(rule.types, rule.type);
+  const setActiveTypes = (next: MediaTypeToken[]) => {
+    patch({ types: next, type: toLegacyMediaFilter(next) });
+  };
+
+  const full: SmartFolderRule = {
+    ...rule,
+    types: activeTypes,
+    type: toLegacyMediaFilter(activeTypes),
+    subs: list(subs, /^\/?r\//i),
+    authors: list(authors, /^\/?u\//i),
+    flairs: flairList(flairsText),
+    excludedFlairs: flairList(excludedFlairsText),
+  };
   const ready = smart ? !isEmptyRule(full) : name.trim().length > 0;
 
   const submit = (e: React.FormEvent) => {
@@ -109,10 +133,18 @@ export function FolderForm({ folder, onDone }: { folder?: SavedFolder; onDone: (
               <Pick key={f.id} on={rule.from === f.id} onClick={() => patch({ from: f.id })}>{f.label}</Pick>
             ))}
           </Row>
-          <Row label="Type">
-            {TYPES.map((t) => (
-              <Pick key={t.id} on={(rule.type || 'all') === t.id} onClick={() => patch({ type: t.id })}>{t.label}</Pick>
-            ))}
+          <Row label="Types">
+            <Pick on={activeTypes.length === 0} onClick={() => setActiveTypes([])}>Anything</Pick>
+            <Pick on={isVisualMediaPreset(activeTypes)} onClick={() => setActiveTypes([...VISUAL_MEDIA_TYPES])}>All media</Pick>
+            {ALL_MEDIA_TYPES.map((token) => {
+              const on = activeTypes.includes(token);
+              return (
+                <Pick key={token} on={on} onClick={() => setActiveTypes(toggleMediaTypeToken(activeTypes, token))}>
+                  {on && <Check className="w-3 h-3 shrink-0" />}
+                  <span>{token === 'text' ? 'Text' : MEDIA_TYPE_LABELS[token]}</span>
+                </Pick>
+              );
+            })}
           </Row>
           <Row label="Length">
             {LENGTHS.map((l) => (
@@ -148,6 +180,26 @@ export function FolderForm({ folder, onDone }: { folder?: SavedFolder; onDone: (
                 style={fieldStyle}
               />
             ))}
+          </div>
+          <div className="grid sm:grid-cols-2 gap-2">
+            <input
+              type="text"
+              value={flairsText}
+              onChange={(e) => setFlairsText(e.target.value)}
+              placeholder="Include flairs (comma separated)"
+              aria-label="Include flairs"
+              className="h-10 md:h-9 px-3 rounded-lg border text-sm md:text-xs outline-none focus:border-[var(--accent)] min-w-0"
+              style={fieldStyle}
+            />
+            <input
+              type="text"
+              value={excludedFlairsText}
+              onChange={(e) => setExcludedFlairsText(e.target.value)}
+              placeholder="Exclude flairs (comma separated)"
+              aria-label="Exclude flairs"
+              className="h-10 md:h-9 px-3 rounded-lg border text-sm md:text-xs outline-none focus:border-[var(--accent)] min-w-0"
+              style={fieldStyle}
+            />
           </div>
           <p className="text-xs" data-testid="rule-text" style={{ color: 'var(--text-secondary)' }}>
             {isEmptyRule(full) ? 'Choose at least one thing the posts have in common.' : describeRule(full)}

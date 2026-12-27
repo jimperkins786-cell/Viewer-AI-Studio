@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { collectFlairs, fetchFlairsOfSub, flairKey } from './flairs';
+import { collectFlairs, fetchFlairsOfSub, flairKey, groupPostsByFlair } from './flairs';
 import { buildFilterSupplementQuery, hasActivePostFilter, matchesPostFilter } from './postFilter';
 import type { PostFilterCriteria } from './postFilter';
 import type { RedditPost } from './types';
@@ -17,10 +17,17 @@ const crit = (x: Partial<PostFilterCriteria>): PostFilterCriteria => ({
 
 test('spellings of one flair are joined under the name the sub gave it', () => {
   const out = collectFlairs(
-    [{ flairText: 'Photos' }, { flairText: 'photos' }, { flairText: 'Photos' }, { flairText: ':cat: Meme' }, {}],
+    [
+      { flairText: 'Photos', subreddit: 'pics' },
+      { flairText: 'photos', subreddit: 'earthporn' },
+      { flairText: 'Photos', subreddit: 'pics' },
+      { flairText: ':cat: Meme', subreddit: 'memes' },
+      {},
+    ],
     [{ raw: 'Guide', count: 0 }, { raw: 'meme', count: 0 }],
   );
   assert.deepEqual(out.map((f) => [f.label, f.count]), [['Photos', 3], ['meme', 1], ['Guide', 0]]);
+  assert.deepEqual(out[0].subs, ['pics', 'earthporn']);
   assert.equal(out[1].raw, 'meme');
   assert.equal(flairKey(':x:'), ':x:');
 });
@@ -52,4 +59,24 @@ test('the search for more matches asks Reddit for the same thing', () => {
   );
   assert.equal(buildFilterSupplementQuery(crit({ flairs: ['A'] })), 'flair_name:"A"');
   assert.equal(buildFilterSupplementQuery(crit({ nsfwFilter: 'sfw' })), null);
+});
+
+test('groupPostsByFlair groups by normalized flair, largest first, with No flair at the end', () => {
+  const posts = [
+    post({ id: '1', flairText: 'OC' }),
+    post({ id: '2' }),
+    post({ id: '3', flairText: ':star: Meme' }),
+    post({ id: '4', flairText: 'meme' }),
+    post({ id: '5', flairText: 'Meme' }),
+  ];
+  const groups = groupPostsByFlair(posts);
+  assert.deepEqual(
+    groups.map((g) => [g.key, g.posts.length]),
+    [
+      ['meme', 3],
+      ['oc', 1],
+      ['__unflaired__', 1],
+    ],
+  );
+  assert.equal(groups[2].label, 'No flair');
 });

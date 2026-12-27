@@ -20,6 +20,7 @@ import {
   EXPERIENCE_PRESETS,
   SORT_META,
   type AccentId,
+  type AutoFitDirection,
   type CardRadius,
   type ExperiencePreset,
   type FeedDensity,
@@ -50,6 +51,11 @@ import {
   formatUiScalePercent,
   stepUiScale,
 } from '../core/uiScale';
+import {
+  MAX_AUTOFIT_MARGIN_PX,
+  MIN_AUTOFIT_MARGIN_PX,
+  clampAutoFitMargin,
+} from '../core/autoFit';
 import { useViewerStore } from '../store/viewerStore';
 
 const THEMES: Array<{ id: ThemeId; name: string; swatch: string; desc: string }> = [
@@ -355,6 +361,142 @@ export function SettingsView() {
                 </div>
               </button>
             ))}
+          </div>
+
+          {/* Auto-Fit Screen Sizing (Fit Mode + Outer Border Margin / Buffer + Stretch Fit) */}
+          <div
+            data-testid="settings-autofit-panel"
+            className="mt-3 p-3.5 rounded-xl border space-y-3"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor:
+                settings.layoutMode === 'autofit' ? 'var(--accent)' : 'var(--border-subtle)',
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  Auto-Fit Screen Sizing
+                </div>
+                <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                  Set how vertical & horizontal posts fit your viewport on mobile and desktop, including exact edge-to-edge or a custom outer border buffer.
+                </div>
+              </div>
+              {settings.layoutMode !== 'autofit' && (
+                <button
+                  type="button"
+                  onClick={() => updateSettings({ layoutMode: 'autofit' })}
+                  className="px-2.5 py-1 rounded-lg border text-[11px] font-semibold hover:bg-[var(--bg-hover)] shrink-0"
+                  style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+                >
+                  Use Auto-fit
+                </button>
+              )}
+            </div>
+
+            <div>
+              <div className="text-[11px] font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>
+                Fit Mode
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {(
+                  [
+                    ['auto', 'Auto (Whole)', 'Largest uncropped fit'],
+                    ['width', 'Fill Width', 'Full width inside margin'],
+                    ['height', 'Fill Height', 'Full height, crops sides'],
+                    ['stretch', 'Stretch Fit', 'Fill both width & height'],
+                  ] as Array<[AutoFitDirection, string, string]>
+                ).map(([dir, label, hint]) => {
+                  const active = settings.autoFitDirection === dir;
+                  return (
+                    <button
+                      key={dir}
+                      type="button"
+                      aria-pressed={active}
+                      data-testid={`settings-autofit-dir-${dir}`}
+                      onClick={() => updateSettings({ autoFitDirection: dir })}
+                      className="p-2 rounded-lg border text-left transition-colors"
+                      style={{
+                        backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                        borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                      }}
+                    >
+                      <div
+                        className="text-xs font-semibold"
+                        style={{ color: active ? 'var(--accent)' : 'var(--text-primary)' }}
+                      >
+                        {label}
+                      </div>
+                      <div className="text-[10.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                        {hint}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="autofit-margin-slider"
+                  className="text-[11px] font-medium"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Outer Screen Border Margin / Buffer
+                </label>
+                <span
+                  className="font-mono-tabular text-xs font-semibold"
+                  style={{ color: 'var(--accent)' }}
+                  data-testid="settings-autofit-margin-value"
+                >
+                  {clampAutoFitMargin(settings.autoFitMarginPx) === 0
+                    ? '0px (Exact Edge)'
+                    : `${clampAutoFitMargin(settings.autoFitMarginPx)}px`}
+                </span>
+              </div>
+              <input
+                id="autofit-margin-slider"
+                data-testid="settings-autofit-margin-slider"
+                type="range"
+                min={MIN_AUTOFIT_MARGIN_PX}
+                max={MAX_AUTOFIT_MARGIN_PX}
+                step={2}
+                value={clampAutoFitMargin(settings.autoFitMarginPx)}
+                onChange={(e) =>
+                  updateSettings({ autoFitMarginPx: clampAutoFitMargin(Number(e.target.value)) })
+                }
+                className="w-full accent-[var(--accent)]"
+              />
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {(
+                  [
+                    [0, '0px Exact'],
+                    [12, '12px Tight'],
+                    [24, '24px Balanced'],
+                    [48, '48px Framed'],
+                    [72, '72px Wide'],
+                  ] as const
+                ).map(([px, label]) => {
+                  const active = clampAutoFitMargin(settings.autoFitMarginPx) === px;
+                  return (
+                    <button
+                      key={px}
+                      type="button"
+                      onClick={() => updateSettings({ autoFitMarginPx: px })}
+                      className="px-2 py-1 rounded-md border text-[11px] font-medium font-mono-tabular transition-colors"
+                      style={{
+                        backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                        borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                        color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         </div>
 

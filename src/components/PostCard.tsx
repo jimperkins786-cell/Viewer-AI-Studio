@@ -1181,6 +1181,7 @@ function PostCardInner({
     ? autoFitStyles(
         settings.autoFitDirection,
         postMediaAspect(post, galleryIdx) || (post.mediaKind === 'gallery' ? null : loadedAspect),
+        settings.autoFitMarginPx,
       )
     : null;
   const mediaAspect = postMediaAspect(post, galleryIdx);
@@ -1188,7 +1189,7 @@ function PostCardInner({
   const reservedVid = reservedVideo(mediaAspect);
   const cardWidth =
     layoutMode === 'autofit' ? fit?.card.width || 'min(100%, var(--autofit-text))' : undefined;
-  const fitImageClass = `w-full h-auto ${fit?.crops ? 'object-cover' : 'object-contain'}`;
+  const fitImageClass = `w-full ${fit?.stretches ? 'object-fill' : fit?.crops ? 'object-cover' : 'h-auto object-contain'}`;
 
   const padClass =
     settings.feedDensity === 'seamless'
@@ -1409,6 +1410,7 @@ function PostCardInner({
                 onOpenFullscreen={onOpenReel}
                 boxStyle={fit?.media || reservedVid}
                 boxCrops={fit?.crops}
+                boxStretches={fit?.stretches}
                 onAspect={fit ? setLoadedAspect : undefined}
               />
             )}
@@ -1472,6 +1474,7 @@ function PostCardInner({
                       onOpenFullscreen={() => onOpenReel(galleryIdx, toReelViewMode())}
                       boxStyle={fit?.media || reservedVid}
                       boxCrops={fit?.crops}
+                      boxStretches={fit?.stretches}
                     />
                   ) : (
                     <ProgressiveImage

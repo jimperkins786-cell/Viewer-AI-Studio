@@ -4,6 +4,7 @@ import type {
   RedditPost,
   SortMode,
   SubredditBalance,
+  TimeWindow,
 } from './types';
 
 export const INITIAL_VISIBLE_COUNT = 25;
@@ -79,9 +80,11 @@ interface SubStats {
   median: number;
   denominator: number;
   commentMedian: number;
+  commentPerScore: number;
   meanLog: number;
   stdLog: number;
   weight: number;
+  sampleSize: number;
 }
 
 /**
@@ -90,13 +93,27 @@ interface SubStats {
  */
 const STATS_SAMPLE_SIZE = 25;
 
-function computeSubStats(allPosts: RedditPost[], weight: number): SubStats {
+function computeSubStats(
+  allPosts: RedditPost[],
+  weight: number,
+  historicalMedian?: number,
+): SubStats {
   const posts = allPosts.slice(0, STATS_SAMPLE_SIZE);
   const scores = posts.map((p) => Math.max(0, p.score));
-  const median = computeMedian(scores);
+  const rawMedian = computeMedian(scores);
+  // When fewer than 10 posts are known for a sub, blend with historicalMedian (if any) so 1-3 post subs don't falsely tie at 1.0x
+  const median =
+    posts.length < 10 && typeof historicalMedian === 'number' && historicalMedian > 0
+      ? (rawMedian * posts.length + historicalMedian * (10 - posts.length)) / 10
+      : rawMedian;
   const denominator = Math.max(median, 10);
   const commentCounts = posts.map((p) => Math.max(0, p.numComments));
   const commentMedian = Math.max(computeMedian(commentCounts), 5);
+  const ratios = posts
+    .filter((p) => p.score >= 10)
+    .map((p) => Math.max(0, p.numComments) / Math.max(10, p.score));
+  const commentPerScore = ratios.length > 0 ? Math.max(0.01, computeMedian(ratios)) : commentMedian / denominator;
+
   const logScores = scores.map((s) => Math.log10(Math.max(1, s) + 1));
   const meanLog =
     logScores.length > 0
@@ -107,17 +124,35 @@ function computeSubStats(allPosts: RedditPost[], weight: number): SubStats {
       ? logScores.reduce((acc, v) => acc + (v - meanLog) ** 2, 0) / logScores.length
       : 0;
   const stdLog = Math.max(Math.sqrt(variance), 0.18);
-  return { median, denominator, commentMedian, meanLog, stdLog, weight: clampWeight(weight) };
+  return {
+    median,
+    denominator,
+    commentMedian,
+    commentPerScore,
+    meanLog,
+    stdLog,
+    weight: clampWeight(weight),
+    sampleSize: posts.length,
+  };
 }
 
 export interface RankOptions {
   sortMode: SortMode;
+  timeWindow?: TimeWindow;
   algorithm: RankingAlgorithm;
   weightsBySub: Record<string, number>;
+  /** Historical solo-fetch medians for subs with few posts currently loaded. */
+  historicalMedians?: Record<string, number>;
+  /** Posts already read by the user (used by Hidden Gems to favor unseen standouts). */
+  readIds?: ReadonlySet<string>;
+  /** Deck rotation offset for Take Turns so sessions pick up where they left off. */
+  deckOffset?: number;
   nowSec?: number;
   seed?: number;
   /** Position of each post (by full name) in Reddit's own mixed listing, when there is one. */
   nativeOrder?: Record<string, number>;
+  /** Apply soft community spacing directly inside rankEqualizedPosts (FeedSession applies it per block). */
+  softSpacing?: boolean;
 }
 
 export function hashStringToSeed(input: string): number {
@@ -158,37 +193,150 @@ export function buildSeededSubOrder(subs: readonly string[], seed: number): stri
 
 interface Candidate {
   post: RankedPost;
+  subKey: string;
   sortKey: number;
   tieKey: number;
   dedupeKey: string;
+  crosspostKey?: string;
 }
 
 /**
- * Equalizes and ranks posts across multiple subreddits using 6 clear balancing modes:
- * - median ("Fair Balance"): Score / subreddit median × weight
- * - round-robin ("Take Turns"): #1 from each sub, then #2, weighted
- * - zscore ("Hidden Gems"): Breakout standard deviations above a sub's norm
- * - velocity ("Fast Climbers"): Newer posts gaining score fast relative to sub size
- * - comments ("Discussion First"): Highest comment activity relative to sub norm
- * - raw ("Pure Score"): Raw upvote count with no balancing
+ * Applies soft community spacing (`score - ln(1 + recentCount)` fading over ~60 posts,
+ * preferring a minimum gap of 6 between repeats of the same sub) to a pre-sorted log-scale pool.
+ * Keeps results diverse while preserving genuine standout ordering.
+ */
+export function applySoftSpacing(
+  ordered: RankedPost[],
+  opts: {
+    recentBySub?: Record<string, number>;
+    lastPosBySub?: Record<string, number>;
+    startIndex?: number;
+    minGap?: number;
+    windowSize?: number;
+    fadeHalfLife?: number;
+  } = {},
+): {
+  posts: RankedPost[];
+  recentBySub: Record<string, number>;
+  lastPosBySub: Record<string, number>;
+} {
+  if (ordered.length <= 2) {
+    return {
+      posts: ordered,
+      recentBySub: { ...(opts.recentBySub || {}) },
+      lastPosBySub: { ...(opts.lastPosBySub || {}) },
+    };
+  }
+
+  const minGap = opts.minGap ?? 6;
+  const lookahead = opts.windowSize ?? 48;
+  const decay = Math.exp(-Math.LN2 / (opts.fadeHalfLife ?? 30));
+  const recent: Record<string, number> = { ...(opts.recentBySub || {}) };
+  const lastPos: Record<string, number> = { ...(opts.lastPosBySub || {}) };
+  const remaining = [...ordered];
+  const out: RankedPost[] = [];
+  let pos = opts.startIndex ?? 0;
+
+  // Quick check: if everything is from a single sub, skip spacing completely
+  const firstSub = normalizeSubKey(ordered[0].subreddit);
+  let multiSub = false;
+  for (let i = 1; i < Math.min(ordered.length, 60); i += 1) {
+    if (normalizeSubKey(ordered[i].subreddit) !== firstSub) {
+      multiSub = true;
+      break;
+    }
+  }
+  if (!multiSub) {
+    return { posts: ordered, recentBySub: recent, lastPosBySub: lastPos };
+  }
+
+  while (remaining.length > 0) {
+    const scanLen = Math.min(remaining.length, lookahead);
+    let bestIdx = 0;
+    let bestVal = -Infinity;
+
+    for (let i = 0; i < scanLen; i += 1) {
+      const p = remaining[i];
+      const sub = normalizeSubKey(p.subreddit);
+      const rc = recent[sub] || 0;
+      const last = lastPos[sub];
+      const gap = last === undefined ? 999 : pos - last;
+      // Soft spacing penalty on log scale: -ln(1 + recentCount), plus a strong nudge inside minGap
+      const gapPenalty = gap < minGap ? 1.15 * ((minGap - gap) / minGap) : 0;
+      const val = p.finalScore - Math.log(1 + rc) - gapPenalty;
+      if (val > bestVal) {
+        bestVal = val;
+        bestIdx = i;
+      }
+    }
+
+    const [picked] = remaining.splice(bestIdx, 1);
+    const sub = normalizeSubKey(picked.subreddit);
+    // Gently decay all active counts each step (fading over ~60 posts)
+    for (const k of Object.keys(recent)) {
+      const nextVal = recent[k] * decay;
+      if (nextVal < 0.02) delete recent[k];
+      else recent[k] = nextVal;
+    }
+    recent[sub] = (recent[sub] || 0) + 1;
+    lastPos[sub] = pos;
+    pos += 1;
+    out.push({ ...picked, rankPosition: out.length + 1 });
+  }
+
+  return { posts: out, recentBySub: recent, lastPosBySub: lastPos };
+}
+
+/**
+ * Equalizes and ranks posts across multiple subreddits using 7 genuinely distinct modes:
+ * - median ("Fair Balance"): ln(score / median) + ln(weight) + soft spacing
+ * - round-robin ("Take Turns"): #1 from each sub in rotated deck order, then #2, weighted
+ * - random ("Random Pick"): True arrival-order-independent hash(seed, postId) across all subs & posts
+ * - zscore ("Hidden Gems"): Breakout z > 0.8 + small-sub discovery + high upvote ratio + unseen boost
+ * - velocity ("Fast Climbers"): Recent record-breakers on Top All/Year (1-yr half-life); fast risers otherwise
+ * - comments ("Discussion First"): Comments above what score predicts (residual conversation intensity)
+ * - raw ("No Balancing"): Pure raw upvotes or Reddit native order
  */
 export function rankEqualizedPosts(
   postsBySub: Record<string, RedditPost[]>,
   options: RankOptions,
 ): RankedPost[] {
-  const { sortMode, algorithm, weightsBySub, nowSec = Date.now() / 1000, seed, nativeOrder } = options;
+  const {
+    sortMode,
+    timeWindow = 'week',
+    algorithm,
+    weightsBySub,
+    historicalMedians,
+    readIds,
+    deckOffset = 0,
+    nowSec = Date.now() / 1000,
+    seed,
+    nativeOrder,
+    softSpacing = false,
+  } = options;
   const candidates: Candidate[] = [];
+  const effSeed = typeof seed === 'number' ? seed : 1337;
+
+  // Build deterministic deck positions for Take Turns so deckOffset continues across sessions
+  const subKeys = Object.keys(postsBySub).map(normalizeSubKey).filter(Boolean);
+  const deckOrder = buildSeededSubOrder(subKeys, effSeed);
+  const deckRankBySub = new Map<string, number>();
+  const deckLen = Math.max(1, deckOrder.length);
+  const normalizedOffset = ((deckOffset % deckLen) + deckLen) % deckLen;
+  for (let i = 0; i < deckOrder.length; i += 1) {
+    const rotatedIdx = (i - normalizedOffset + deckLen) % deckLen;
+    deckRankBySub.set(deckOrder[i], rotatedIdx);
+  }
+
+  const isLongTop = sortMode === 'top' && (timeWindow === 'all' || timeWindow === 'year');
 
   for (const [rawSubKey, rawPosts] of Object.entries(postsBySub)) {
     const subKey = normalizeSubKey(rawSubKey);
     const cleanPosts = rawPosts.filter((p) => !p.stickied);
     if (cleanPosts.length === 0) continue;
 
-    const stats = computeSubStats(cleanPosts, weightsBySub[subKey] ?? 1.0);
-    const subStableJitter =
-      typeof seed === 'number'
-        ? hashStringToSeed(`${seed}:${subKey}`) / 4294967296
-        : 0;
+    const stats = computeSubStats(cleanPosts, weightsBySub[subKey] ?? 1.0, historicalMedians?.[subKey]);
+    const deckRank = deckRankBySub.get(subKey) ?? 0;
 
     // Posts arrive in Reddit's order, which is the only way to know its hot and controversial order
     const ordered =
@@ -198,19 +346,34 @@ export function rankEqualizedPosts(
           ? [...cleanPosts].sort((a, b) => b.createdUtc - a.createdUtc)
           : cleanPosts;
 
+    // For Random mode: assign each post in this sub a uniform random draw slot ignoring rank,
+    // strictly derived from hash(seed, post.fullName) so arrival order NEVER affects order!
+    let randomSlotByFullName: Map<string, number> | null = null;
+    if (algorithm === 'random' && sortMode !== 'new' && sortMode !== 'rising') {
+      const keyed = ordered
+        .map((p) => ({
+          fullName: p.fullName,
+          h: hashStringToSeed(`${effSeed}:pick:${p.fullName}`),
+        }))
+        .sort((a, b) => a.h - b.h || a.fullName.localeCompare(b.fullName));
+      randomSlotByFullName = new Map(keyed.map((entry, drawIdx) => [entry.fullName, drawIdx]));
+    }
+
     ordered.forEach((post, idx) => {
       const relativeScore = post.score / stats.denominator;
+      const logRatio = Math.log(Math.max(1, post.score) / stats.denominator) + Math.log(stats.weight);
       const commentRatio = post.numComments / stats.commentMedian;
       const logScore = Math.log10(Math.max(1, post.score) + 1);
       const zScore = (logScore - stats.meanLog) / stats.stdLog;
       const ageHours = Math.max(0.25, (nowSec - post.createdUtc) / 3600);
+      const ageYears = ageHours / (24 * 365.25);
       const velocityRaw = (relativeScore * stats.weight) / Math.pow(ageHours + 2, 0.65);
       const velocityDisplay = velocityRaw * 5;
       const virtualSlot = (idx + 0.35) / stats.weight;
 
       let sortKey = 0;
       let tieKey = relativeScore;
-      let finalScore = relativeScore * stats.weight;
+      let finalScore = logRatio;
       let badgeText = `${relativeScore.toFixed(1)}× typical`;
 
       if (sortMode === 'new') {
@@ -233,45 +396,66 @@ export function rankEqualizedPosts(
         switch (algorithm) {
           case 'round-robin': {
             const roundBucket = Math.floor(idx / Math.max(0.2, stats.weight));
-            const withinRound =
-              typeof seed === 'number'
-                ? subStableJitter * 100
-                : Math.min(99, relativeScore * 10);
-            sortKey = 1_000_000 - roundBucket * 1000 + withinRound;
+            // Rotated deck rank guarantees each community takes a turn in deterministic order
+            const withinRound = 1 - deckRank / deckLen;
+            sortKey = 1_000_000 - roundBucket * 1000 + withinRound * 500;
             tieKey = relativeScore * stats.weight;
             finalScore = sortKey;
             badgeText = `#${idx + 1} in sub · ${relativeScore.toFixed(1)}×`;
             break;
           }
           case 'random': {
-            const effSeed = typeof seed === 'number' ? seed : 1337;
-            const roundJitter = hashStringToSeed(`${effSeed}:r${idx}:${subKey}`) / 4294967296;
-            sortKey = 1_000_000 - idx * 1000 + roundJitter * 500;
-            tieKey = roundJitter;
+            // True arrival-order-independent random: picks random sub + ANY of its 100 posts (ignoring rank!)
+            const drawSlot = randomSlotByFullName?.get(post.fullName) ?? idx;
+            const slotHash = hashStringToSeed(`${effSeed}:s${drawSlot}:${subKey}:${post.fullName}`) / 4294967296;
+            // Weight shifts drawSlot subtly so boosted subs appear proportionally more often
+            const weightedSlot = drawSlot / Math.max(0.25, stats.weight);
+            sortKey = 1_000_000 - Math.floor(weightedSlot) * 1000 + slotHash * 900;
+            tieKey = slotHash;
             finalScore = sortKey;
-            badgeText = `#${idx + 1} pick · ${formatScore(post.score)}`;
+            badgeText = `Random · ${formatScore(post.score)}`;
             break;
           }
           case 'zscore': {
-            finalScore = Math.max(0.1, 2.0 + zScore) * stats.weight;
+            // Hidden Gems: require genuine breakout (z > 1 boosted strongly), then reward smaller subs,
+            // high upvote ratio, and unseen posts so it surfaces gems rather than mirroring Fair Balance!
+            const isBreakout = zScore >= 1.0 ? 2.2 : zScore >= 0.5 ? 0.8 : -1.5;
+            const smallSubBoost = 2.4 / Math.log10(stats.denominator + 25);
+            const ratioBoost = (Math.min(1, Math.max(0.5, post.upvoteRatio)) - 0.85) * 4.0;
+            const unseenBoost = readIds ? (readIds.has(post.id) ? -0.6 : 0.45) : 0;
+            finalScore = isBreakout + zScore * 0.75 + smallSubBoost + ratioBoost + unseenBoost + Math.log(stats.weight);
             sortKey = finalScore;
-            tieKey = relativeScore;
+            tieKey = post.upvoteRatio;
             const sign = zScore >= 0 ? '+' : '';
-            badgeText = `${sign}${zScore.toFixed(1)}σ gem · ${relativeScore.toFixed(1)}×`;
+            badgeText = `${sign}${zScore.toFixed(1)}σ gem · ${Math.round(post.upvoteRatio * 100)}%`;
             break;
           }
           case 'velocity': {
-            finalScore = velocityRaw;
-            sortKey = velocityRaw;
-            tieKey = relativeScore;
-            badgeText = `${velocityDisplay.toFixed(1)}/hr · ${relativeScore.toFixed(1)}×`;
+            if (isLongTop) {
+              // Recent record-breakers on Top All Time / Year: 1-year half-life on log score ratio
+              finalScore = logRatio - Math.LN2 * ageYears;
+              sortKey = finalScore;
+              tieKey = post.createdUtc;
+              badgeText = `${formatRelativeAge(post.createdUtc, nowSec)} · ${relativeScore.toFixed(1)}×`;
+            } else {
+              // Shorter windows: log-velocity favoring rapid recent climbers
+              finalScore = Math.log(1 + Math.max(0, relativeScore) * stats.weight) - 0.75 * Math.log(ageHours + 2);
+              sortKey = finalScore;
+              tieKey = velocityRaw;
+              badgeText = `${velocityDisplay.toFixed(1)}/hr · ${relativeScore.toFixed(1)}×`;
+            }
             break;
           }
           case 'comments': {
-            finalScore = commentRatio * stats.weight;
+            // Discussion First: comments ABOVE what score predicts (with minimum ~20-comment preference)
+            const expectedComments = Math.max(5, stats.commentPerScore * Math.max(10, post.score));
+            const residual = Math.log((post.numComments + 5) / (expectedComments + 5));
+            const volumeBonus = 0.35 * Math.log10(Math.max(1, post.numComments) + 1);
+            const floorPenalty = post.numComments < 20 ? -1.4 * ((20 - post.numComments) / 20) : 0;
+            finalScore = residual + volumeBonus + floorPenalty + Math.log(stats.weight);
             sortKey = finalScore;
             tieKey = post.numComments;
-            badgeText = `${commentRatio.toFixed(1)}× talk · ${formatScore(post.numComments)} cmt`;
+            badgeText = `${formatScore(post.numComments)} cmt · ${commentRatio.toFixed(1)}× talk`;
             break;
           }
           case 'raw': {
@@ -293,14 +477,13 @@ export function rankEqualizedPosts(
           case 'median':
           default: {
             if (sortMode === 'best') {
-              // Best blends Reddit's upvote ratio + sub-normalized popularity + freshness
-              const ratioBoost = Math.pow(Math.max(0.5, post.upvoteRatio), 2);
-              finalScore = relativeScore * ratioBoost * stats.weight;
+              const ratioBoost = Math.log(Math.pow(Math.max(0.5, post.upvoteRatio), 2));
+              finalScore = logRatio + ratioBoost;
               sortKey = finalScore;
               tieKey = zScore;
               badgeText = `${relativeScore.toFixed(1)}× · ${Math.round(post.upvoteRatio * 100)}%`;
             } else {
-              finalScore = relativeScore * stats.weight;
+              finalScore = logRatio;
               sortKey = finalScore;
               tieKey = zScore;
               badgeText = `${relativeScore.toFixed(1)}× MED`;
@@ -311,9 +494,11 @@ export function rankEqualizedPosts(
       }
 
       candidates.push({
+        subKey,
         sortKey,
         tieKey,
         dedupeKey: dedupeKeyOf(post),
+        crosspostKey: post.crosspostParent || post.crosspostParentPermalink || undefined,
         post: {
           ...post,
           rankPosition: 0,
@@ -339,25 +524,42 @@ export function rankEqualizedPosts(
       b.post.createdUtc - a.post.createdUtc,
   );
 
-  // Deduplicate by post ID and normalized URL
+  // Deduplicate by post ID, crosspost parent, and normalized media/link URL
   const seenIds = new Set<string>();
+  const seenCrossposts = new Set<string>();
   const seenUrls = new Set<string>();
-  const result: RankedPost[] = [];
+  const deduped: RankedPost[] = [];
 
   for (const item of candidates) {
     const id = item.post.id;
+    const fullName = item.post.fullName;
     const normUrl = item.dedupeKey;
-    if (seenIds.has(id)) continue;
+    const cpKey = item.crosspostKey;
+    if (seenIds.has(id) || seenCrossposts.has(fullName)) continue;
+    if (cpKey && (seenCrossposts.has(cpKey) || seenIds.has(cpKey.replace(/^t3_/, '')))) continue;
     if (normUrl && seenUrls.has(normUrl)) continue;
     seenIds.add(id);
+    seenCrossposts.add(fullName);
+    if (cpKey) seenCrossposts.add(cpKey);
     if (normUrl) seenUrls.add(normUrl);
-    result.push({
+    deduped.push({
       ...item.post,
-      rankPosition: result.length + 1,
+      rankPosition: deduped.length + 1,
     });
   }
 
-  return result;
+  // Apply soft community spacing when requested directly (FeedSession applies it per committed block)
+  const shouldSpace =
+    softSpacing &&
+    sortMode !== 'new' &&
+    sortMode !== 'rising' &&
+    (algorithm === 'median' || algorithm === 'zscore' || algorithm === 'velocity' || algorithm === 'comments');
+
+  if (shouldSpace && deduped.length > 2) {
+    return applySoftSpacing(deduped).posts;
+  }
+
+  return deduped;
 }
 
 /**

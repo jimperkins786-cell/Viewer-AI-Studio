@@ -141,6 +141,8 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
           map.delete(k);
           return null;
         }
+        map.delete(k);
+        map.set(k, e);
         return e.value;
       },
       set: (k: string, value: T, ttlMs: number) => {
@@ -157,14 +159,15 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
   };
 
   const homeCache = makeTtlMap<HomeApiResponse>(40);
-  const postsCache = makeTtlMap<CachedListing>(300);
+  const postsCache = makeTtlMap<CachedListing>(1500);
   const commentsCache = makeTtlMap<CommentsApiResponse>(60);
   const aboutCache = makeTtlMap<SubredditAbout>(120);
 
-  const getListingTtlMs = (sort: SortMode): number => {
-    if (sort === 'new' || sort === 'rising') return 45_000;
-    if (sort === 'hot' || sort === 'best') return 90_000;
-    return 5 * 60_000;
+  const getListingTtlMs = (sort: SortMode, t?: TimeWindow): number => {
+    if (sort === 'new' || sort === 'rising') return 3 * 60_000;
+    if (sort === 'hot' || sort === 'best') return 15 * 60_000;
+    if (sort === 'top' && (t === 'all' || t === 'year')) return 6 * 60 * 60_000;
+    return 30 * 60_000;
   };
 
   const getCachedAccountSnapshot = (): AccountInfo | null => {
@@ -347,8 +350,9 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
     return p;
   };
 
-  const MAX_REQUESTS_PER_MINUTE = 240;
-  let rateLeft = MAX_REQUESTS_PER_MINUTE;
+  const MAX_REQUESTS_PER_MINUTE = 600;
+  const DEFAULT_WINDOW_BUDGET = 600;
+  let rateLeft = DEFAULT_WINDOW_BUDGET;
   let rateResetAt = 0;
   const recentRequests: number[] = [];
   const noteRateLimit = (headers?: Headers) => {
@@ -356,13 +360,15 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
     recentRequests.push(now);
     const left = headers?.get?.('x-ratelimit-remaining');
     const reset = Number(headers?.get?.('x-ratelimit-reset'));
-    if (left && !Number.isNaN(Number(left))) rateLeft = Math.max(0, Math.floor(Number(left)));
-    if (reset > 0) rateResetAt = now + reset * 1000;
+    if (left !== null && left !== undefined && left !== '' && !Number.isNaN(Number(left))) {
+      rateLeft = Math.max(0, Math.floor(Number(left)));
+    }
+    if (!Number.isNaN(reset) && reset > 0) rateResetAt = now + reset * 1000;
   };
   const getRateBudget = (): number => {
     const now = Date.now();
     while (recentRequests.length > 0 && now - recentRequests[0] > 60_000) recentRequests.shift();
-    if (now >= rateResetAt) rateLeft = MAX_REQUESTS_PER_MINUTE;
+    if (now >= rateResetAt) rateLeft = DEFAULT_WINDOW_BUDGET;
     return Math.min(rateLeft, Math.max(0, MAX_REQUESTS_PER_MINUTE - recentRequests.length));
   };
 
@@ -713,8 +719,10 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
         postsBySub,
         after: data?.data?.after || null,
         source: authMode === 'oauth' ? 'reddit-oauth' : 'reddit-app',
+        rateLimitRemaining: getRateBudget(),
+        rateLimitResetAt: rateResetAt || Date.now() + 60_000,
       };
-      homeCache.set(cacheKey, result, getListingTtlMs(params.sort));
+      homeCache.set(cacheKey, result, getListingTtlMs(params.sort, params.t));
       return result;
     } catch {
       return {
@@ -733,8 +741,9 @@ export function createNativeRedditClient(deps: NativeRedditClientDeps = {}) {
     cache: postsCache,
     ttlMs: getListingTtlMs,
     budget: getRateBudget,
+    resetAt: () => rateResetAt || Date.now() + 60_000,
     seedPosts: SEED_POSTS_BY_SUB,
-    concurrency: 10,
+    concurrency: 16,
   });
 
   const fetchComments = async (

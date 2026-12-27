@@ -8,7 +8,7 @@ export type LayoutMode =
   | 'compact'
   | 'showcase'
   | 'split';
-export type AutoFitDirection = 'auto' | 'width' | 'height';
+export type AutoFitDirection = 'auto' | 'width' | 'height' | 'stretch';
 export type FeedDensity = 'seamless' | 'compact' | 'comfortable';
 export type CardRadius = 'sharp' | 'crisp' | 'soft';
 export type NsfwMode = 'blur' | 'show' | 'hide';
@@ -26,6 +26,7 @@ export type RankingAlgorithm =
   | 'comments'
   | 'raw';
 export type MediaFilter = 'all' | 'media' | 'images' | 'video' | 'galleries' | 'comics' | 'text';
+export type MediaTypeToken = 'photos' | 'gifs' | 'videos' | 'galleries' | 'comics' | 'text';
 export type CommentSort = 'top' | 'confidence' | 'new' | 'controversial' | 'old' | 'qa';
 export type InboxBox = 'inbox' | 'unread' | 'comments' | 'messages' | 'mentions' | 'sent';
 export type LibraryTab = 'saved' | 'upvoted' | 'downvoted' | 'hidden' | 'read';
@@ -36,6 +37,7 @@ export type AppSection =
   | 'creators'
   | 'foryou'
   | 'library'
+  | 'history'
   | 'stats'
   | 'inbox'
   | 'account'
@@ -67,6 +69,7 @@ export interface SmartFolderRule {
   words?: string;
   exclude?: string;
   type?: MediaFilter;
+  types?: MediaTypeToken[];
   minSec?: number;
   maxSec?: number;
   sound?: boolean;
@@ -74,6 +77,7 @@ export interface SmartFolderRule {
   subs?: string[];
   authors?: string[];
   flairs?: string[];
+  excludedFlairs?: string[];
   minScore?: number;
 }
 
@@ -104,11 +108,13 @@ export interface FilterPreset {
   includeWords: string;
   excludeWords: string;
   mediaFilter: MediaFilter;
+  mediaTypes?: MediaTypeToken[];
   minScore: number;
   hasSoundOnly?: boolean;
   durationFilter?: VideoDurationFilter;
   nsfwFilter?: NsfwFilter;
   flairs?: string[];
+  excludedFlairs?: string[];
 }
 
 export interface SubredditSortPref {
@@ -219,6 +225,7 @@ export interface RedditPost {
   redgifsTags?: string[];
   redgifsNiches?: string[];
   redgifsViews?: number;
+  crosspostParent?: string;
   crosspostParentSub?: string;
   crosspostParentTitle?: string;
   crosspostParentPermalink?: string;
@@ -400,6 +407,8 @@ export interface ViewerSettings {
   enableWakeLock: boolean;
   reelAutoAdvanceLoops: 0 | 1 | 2 | 3;
   autoFitDirection: AutoFitDirection;
+  /** Outer buffer in px from viewport borders in Auto-fit mode (0 = exact edge-to-edge, up to 96px). */
+  autoFitMarginPx: number;
   reelBarMode: ReelBarMode;
   reelMouseReveal: ReelMouseReveal;
   reelSideButtons: ReelSideButtons;
@@ -534,6 +543,7 @@ export const DEFAULT_SETTINGS: ViewerSettings = {
   enableWakeLock: true,
   reelAutoAdvanceLoops: 0,
   autoFitDirection: 'auto',
+  autoFitMarginPx: 16,
   reelBarMode: 'frame',
   reelMouseReveal: 'move',
   reelSideButtons: 'forward-next',
@@ -636,37 +646,37 @@ export const ALGORITHM_META: Record<
     label: 'Fair Balance',
     tagline: 'Levels small & huge subreddits',
     explanation:
-      'Divides every post score by its subreddit’s typical median score so a 300-point hit in a small sub ranks alongside a 10,000-point hit in a mega sub.',
+      'Compares each post against its community’s true median score on a log scale with gentle community spacing, so small and mega subreddits share the feed fairly.',
   },
   'round-robin': {
     label: 'Take Turns',
-    tagline: '#1 from each sub, then #2',
+    tagline: 'Cycles evenly through every community',
     explanation:
-      'Gives every subreddit an equal slot in a saved shuffled order: shows the #1 post from every community before any #2 post appears. Hit Reset for a new order.',
+      'Steps through your saved shuffled deck of every community and creator one turn at a time, remembering your deck position across visits until you hit Reset.',
   },
   random: {
     label: 'Random Pick',
-    tagline: 'Random sub, top post',
+    tagline: 'True locked random across all communities',
     explanation:
-      'Picks a completely random subreddit or creator and shows its top post, cycling through all communities before repeating. Order stays saved until you hit Reset.',
+      'Picks random communities and random posts from their full listing using a locked seed — completely independent of load order — and stays fixed until you hit Reset.',
   },
   zscore: {
     label: 'Hidden Gems',
-    tagline: 'Unusual breakout spikes',
+    tagline: 'Standout hits from smaller communities',
     explanation:
-      'Finds posts performing far above a subreddit’s normal range — great for surfacing rare viral standouts.',
+      'Finds high-approval breakout posts well above their community’s norm, boosting smaller and mid-sized communities and unseen posts.',
   },
   velocity: {
     label: 'Fast Climbers',
-    tagline: 'Fastest upvotes per hour',
+    tagline: 'Recent record-breakers & fast risers',
     explanation:
-      'Favors newer posts gaining momentum quickly relative to their subreddit’s normal pace.',
+      'On Top All Time / Year, surfaces recent record-breakers with a 1-year half-life; on shorter windows, highlights fresh posts gaining upvotes fastest.',
   },
   comments: {
     label: 'Discussion First',
-    tagline: 'Biggest conversations first',
+    tagline: 'More conversation than score predicts',
     explanation:
-      'Ranks posts by comment activity relative to their community so active threads rise to the top.',
+      'Ranks posts with unusually high comment activity relative to what their upvote score predicts, surfacing genuine discussions instead of passive upvotes.',
   },
   raw: {
     label: 'No Balancing',

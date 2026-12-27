@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Minus, Plus, RotateCcw, Search, X } from 'lucide-react';
+import { Minus, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import { useViewerStore } from '../store/viewerStore';
 import { formatScore, normalizeSubKey } from '../core/ranking';
 import { AppLink } from './AppLink';
@@ -20,10 +20,21 @@ export function BalancesDrawer({ onClose, isMobileSheet = false }: BalancesDrawe
     inlineQuery,
     setInlineQuery,
     algorithm,
+    pendingSubs,
+    errorsBySub,
+    getActiveSubreddits,
+    sampleAllCommunities,
+    stopSamplingAll,
+    retryFailedCommunities,
+    samplingAll,
+    feedRefreshing,
   } = useViewerStore();
 
   const [filterText, setFilterText] = useState('');
   const balances = getBalances();
+  const activeSubs = getActiveSubreddits();
+  const totalCommunities = activeSubs.length;
+  const failedCount = activeSubs.filter((s) => errorsBySub[normalizeSubKey(s)]).length;
 
   const visibleBalances = filterText.trim()
     ? balances.filter((b) => b.subreddit.toLowerCase().includes(filterText.trim().toLowerCase()))
@@ -49,7 +60,9 @@ export function BalancesDrawer({ onClose, isMobileSheet = false }: BalancesDrawe
             Equalizer & Weights
           </h2>
           <p className="text-[11px] font-mono-tabular" style={{ color: 'var(--text-muted)' }}>
-            {balances.length} active · {algorithm}
+            {totalCommunities > balances.length
+              ? `${balances.length} of ${totalCommunities} sampled · ${algorithm}`
+              : `${balances.length} active · ${algorithm}`}
           </p>
         </div>
         <button
@@ -63,8 +76,54 @@ export function BalancesDrawer({ onClose, isMobileSheet = false }: BalancesDrawe
         </button>
       </div>
 
-      {/* Quick Feed Text Filter + Sub Search */}
+      {/* Quick Feed Text Filter + Sub Search + Sample All */}
       <div className="p-3 border-b space-y-2 shrink-0" style={{ borderColor: 'var(--border-subtle)' }}>
+        {samplingAll && pendingSubs.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => stopSamplingAll()}
+            data-testid="balances-stop-sampling-btn"
+            className="w-full px-3 py-1.5 rounded-[var(--radius-control)] border text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-[var(--bg-hover)]"
+            style={{
+              borderColor: 'var(--border-strong)',
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <RefreshCw className="w-3 h-3 animate-spin" style={{ color: 'var(--accent)' }} />
+            <span>Sampling ({pendingSubs.length} left) · Stop</span>
+          </button>
+        ) : pendingSubs.length > 0 ? (
+          <button
+            type="button"
+            disabled={feedRefreshing}
+            onClick={() => void sampleAllCommunities()}
+            data-testid="balances-sample-all-btn"
+            className="w-full px-3 py-1.5 rounded-[var(--radius-control)] border text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            style={{
+              borderColor: 'var(--accent)',
+              backgroundColor: 'var(--accent-soft)',
+              color: 'var(--accent)',
+            }}
+          >
+            <RefreshCw className={`w-3 h-3 ${feedRefreshing ? 'animate-spin' : ''}`} />
+            <span>
+              {feedRefreshing
+                ? 'Sampling communities…'
+                : `Sample all (${pendingSubs.length} remaining)`}
+            </span>
+          </button>
+        ) : failedCount > 0 ? (
+          <button
+            type="button"
+            onClick={() => void retryFailedCommunities()}
+            className="w-full px-3 py-1.5 rounded-[var(--radius-control)] border text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Retry {failedCount} unavailable</span>
+          </button>
+        ) : null}
         <div className="relative">
           <Search
             className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2"

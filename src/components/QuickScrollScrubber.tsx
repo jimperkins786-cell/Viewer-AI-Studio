@@ -6,6 +6,7 @@ import {
   ChevronsUpDown,
   FastForward,
   Loader2,
+  RotateCcw,
   Square,
   X,
 } from 'lucide-react';
@@ -71,7 +72,15 @@ export function QuickScrollScrubber({
   open: controlledOpen,
   onClose,
 }: QuickScrollScrubberProps) {
-  const { settings, pushToast, quickScrollOpen, setQuickScrollOpen } = useViewerStore();
+  const {
+    settings,
+    pushToast,
+    quickScrollOpen,
+    setQuickScrollOpen,
+    reverseOrder,
+    anchorClimbActive,
+    exitReverseScroll,
+  } = useViewerStore();
   const isOpen = controlledOpen !== undefined ? controlledOpen : quickScrollOpen;
   const closePanel = useCallback(() => {
     if (onClose) onClose();
@@ -188,9 +197,19 @@ export function QuickScrollScrubber({
   const jumpPosition = async (progress: number, deepEnd = false) => {
     if (progress === 0) {
       setSliderIdx(0);
-      const scrollEl = document.getElementById('viewer-main-scroll');
-      if (scrollEl) scrollEl.scrollTo({ top: 0, behavior: 'instant' });
-      else window.scrollTo({ top: 0, behavior: 'instant' });
+      onEnsureVisibleIndex?.(0);
+      const scrollTopNow = () => {
+        const scrollEl = document.getElementById('viewer-main-scroll');
+        if (scrollEl) scrollEl.scrollTo({ top: 0, behavior: 'instant' });
+        else window.scrollTo({ top: 0, behavior: 'instant' });
+      };
+      if (reverseOrder) {
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(scrollTopNow);
+        });
+      } else {
+        scrollTopNow();
+      }
       return;
     }
 
@@ -362,6 +381,23 @@ export function QuickScrollScrubber({
           </div>
         )}
 
+        {/* Exit Backwards Scroll shortcut whenever Reverse Scroll or Anchor Climb is active */}
+        {(reverseOrder || anchorClimbActive) && (
+          <button
+            type="button"
+            data-testid="quick-scroll-exit-reverse"
+            onClick={() => {
+              exitReverseScroll();
+              closePanel();
+            }}
+            className="w-full py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5"
+            style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Exit backwards scroll · Back to top (#1)</span>
+          </button>
+        )}
+
         {/* Top / Middle / Bottom / Deep End */}
         <div className="grid grid-cols-3 gap-1.5">
           <button
@@ -372,7 +408,7 @@ export function QuickScrollScrubber({
             style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
           >
             <ArrowUpToLine className="w-3.5 h-3.5" />
-            <span>Top</span>
+            <span>{reverseOrder ? 'Top (Earliest)' : 'Top'}</span>
           </button>
           <button
             type="button"
@@ -391,7 +427,7 @@ export function QuickScrollScrubber({
             style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
           >
             <ArrowDownToLine className="w-3.5 h-3.5" />
-            <span>Bottom</span>
+            <span>{reverseOrder ? 'Bottom (#1)' : 'Bottom'}</span>
           </button>
         </div>
 

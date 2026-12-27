@@ -4,16 +4,24 @@ import type { RedditPost } from '../core/types';
 import { useViewerStore } from '../store/viewerStore';
 
 /** The filter chosen in the filter panel. It applies to every list of posts in the app. */
-export function usePostFilter(): { criteria: PostFilterCriteria; active: boolean; activeCount: number } {
+export function usePostFilter(): {
+  criteria: PostFilterCriteria;
+  active: boolean;
+  activeCount: number;
+  groupByFlair: boolean;
+} {
   const {
     inlineQuery,
     excludeWords,
     mediaFilter,
+    mediaTypes,
     minScore,
     hasSoundOnly,
     durationFilter,
     nsfwFilter,
     activeFlairFilters,
+    excludedFlairFilters,
+    groupByFlair,
     videoFactsVersion,
   } = useViewerStore();
   const facts = hasSoundOnly || durationFilter !== 'all' ? videoFactsVersion : 0;
@@ -22,15 +30,30 @@ export function usePostFilter(): { criteria: PostFilterCriteria; active: boolean
       includeWords: inlineQuery,
       excludeWords,
       mediaFilter,
+      mediaTypes,
       minScore,
       hasSoundOnly,
       durationFilter,
       nsfwFilter,
       flairs: activeFlairFilters,
+      excludedFlairs: excludedFlairFilters,
     };
     const activeCount = countActivePostFilters(criteria);
-    return { criteria, active: activeCount > 0, activeCount };
-  }, [inlineQuery, excludeWords, mediaFilter, minScore, hasSoundOnly, durationFilter, nsfwFilter, activeFlairFilters, facts]);
+    return { criteria, active: activeCount > 0, activeCount, groupByFlair };
+  }, [
+    inlineQuery,
+    excludeWords,
+    mediaFilter,
+    mediaTypes,
+    minScore,
+    hasSoundOnly,
+    durationFilter,
+    nsfwFilter,
+    activeFlairFilters,
+    excludedFlairFilters,
+    groupByFlair,
+    facts,
+  ]);
 }
 
 /** Tells the filter panel what the list on screen holds, for its flairs and match count. */

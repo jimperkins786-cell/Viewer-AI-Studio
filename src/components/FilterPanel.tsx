@@ -1,20 +1,30 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BookmarkPlus, Check, Filter, FolderPlus, Loader2, Search, Trash2, Volume2, X } from 'lucide-react';
+import {
+  BookmarkPlus,
+  Check,
+  Eye,
+  Filter,
+  FolderPlus,
+  Layers,
+  Loader2,
+  Minus,
+  Search,
+  Trash2,
+  Volume2,
+  X,
+} from 'lucide-react';
 import { describeRule, ruleFromFilter } from '../core/smartFolders';
-import { collectFlairs, flairKey } from '../core/flairs';
-import type { MediaFilter, NsfwFilter, TimeWindow, VideoDurationFilter } from '../core/types';
+import { collectFlairs, flairKey, type FlairOption } from '../core/flairs';
+import { searchFlairs } from '../core/flairSearch';
+import {
+  ALL_MEDIA_TYPES,
+  isVisualMediaPreset,
+  MEDIA_TYPE_LABELS,
+} from '../core/postFilter';
+import type { MediaTypeToken, NsfwFilter, TimeWindow, VideoDurationFilter } from '../core/types';
 import { usePostFilter } from '../hooks/usePostFilter';
 import { useViewerStore } from '../store/viewerStore';
 
-const TYPES: Array<{ id: MediaFilter; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'media', label: 'Media' },
-  { id: 'video', label: 'Videos' },
-  { id: 'images', label: 'Images' },
-  { id: 'galleries', label: 'Galleries' },
-  { id: 'comics', label: 'Comics' },
-  { id: 'text', label: 'Text' },
-];
 const RATINGS: Array<{ id: NsfwFilter; label: string }> = [
   { id: 'all', label: 'All posts' },
   { id: 'only', label: 'Only NSFW' },
@@ -45,10 +55,11 @@ const FLAIRS_SHOWN = 24;
 function Chip({
   active,
   neutral = false,
+  danger = false,
   onClick,
   children,
   ...rest
-}: { active: boolean; neutral?: boolean } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
+}: { active: boolean; neutral?: boolean; danger?: boolean } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
   const highlighted = active && !neutral;
   return (
     <button
@@ -58,21 +69,27 @@ function Chip({
       onClick={onClick}
       className="min-h-[34px] md:min-h-[30px] px-2.5 rounded-lg text-xs font-medium border inline-flex items-center gap-1.5 transition-colors disabled:opacity-40"
       style={{
-        borderColor: highlighted
-          ? 'var(--accent)'
-          : active
-            ? 'var(--border-strong)'
-            : 'var(--border-subtle)',
-        backgroundColor: highlighted
-          ? 'var(--accent-soft)'
-          : active
-            ? 'var(--bg-hover)'
-            : 'var(--bg-elevated)',
-        color: highlighted
-          ? 'var(--accent)'
-          : active
-            ? 'var(--text-primary)'
-            : 'var(--text-secondary)',
+        borderColor: danger
+          ? 'rgba(239, 68, 68, 0.55)'
+          : highlighted
+            ? 'var(--accent)'
+            : active
+              ? 'var(--border-strong)'
+              : 'var(--border-subtle)',
+        backgroundColor: danger
+          ? 'rgba(239, 68, 68, 0.12)'
+          : highlighted
+            ? 'var(--accent-soft)'
+            : active
+              ? 'var(--bg-hover)'
+              : 'var(--bg-elevated)',
+        color: danger
+          ? '#f87171'
+          : highlighted
+            ? 'var(--accent)'
+            : active
+              ? 'var(--text-primary)'
+              : 'var(--text-secondary)',
       }}
       {...rest}
     >
@@ -127,6 +144,8 @@ function OpenFilterPanel() {
   const {
     section,
     activeSubreddit,
+    activeFeedId,
+    feeds,
     sortMode,
     timeWindow,
     setTimeWindow,
@@ -136,8 +155,9 @@ function OpenFilterPanel() {
     setInlineQuery,
     excludeWords,
     setExcludeWords,
-    mediaFilter,
-    setMediaFilter,
+    mediaTypes,
+    toggleMediaType,
+    setMediaPreset,
     minScore,
     setMinScore,
     hasSoundOnly,
@@ -147,10 +167,16 @@ function OpenFilterPanel() {
     nsfwFilter,
     setNsfwFilter,
     activeFlairFilters,
+    excludedFlairFilters,
+    groupByFlair,
     setFlairFilters,
     toggleFlairFilter,
+    setExcludedFlairFilters,
+    toggleExcludeFlairFilter,
+    setGroupByFlair,
     subFlairs,
     loadSubFlairs,
+    loadMultiSubFlairs,
     filterSource,
     filterScanning,
     pumpFilteredPosts,
@@ -162,21 +188,32 @@ function OpenFilterPanel() {
     deleteFilterPreset,
     createSavedFolder,
     loadLibraryTab,
+    sweptReadIds,
+    restoreSweptReadPosts,
   } = useViewerStore();
   const { active, activeCount, criteria } = usePostFilter();
   const [flairSearch, setFlairSearch] = useState('');
+  const [flairMode, setFlairMode] = useState<'include' | 'exclude'>('include');
   const [allFlairs, setAllFlairs] = useState(false);
   const [presetName, setPresetName] = useState<string | null>(null);
 
   const close = () => setFilterBarOpen(false);
   const flairSub = section === 'feed' ? activeSubreddit : null;
+  const activeMultiSubs = useMemo(() => {
+    if (section !== 'feed' || activeSubreddit) return [];
+    const found = feeds.find((f) => f.id === activeFeedId);
+    return found?.subreddits || [];
+  }, [section, activeSubreddit, feeds, activeFeedId]);
   const listed = flairSub ? subFlairs[flairSub] : undefined;
 
   useEffect(() => {
     if (flairSub) void loadSubFlairs(flairSub);
+    else if (activeMultiSubs.length > 0 && activeMultiSubs.length <= 40) {
+      void loadMultiSubFlairs(activeMultiSubs);
+    }
     setFlairSearch('');
     setAllFlairs(false);
-  }, [flairSub, loadSubFlairs]);
+  }, [flairSub, activeMultiSubs, loadSubFlairs, loadMultiSubFlairs]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -188,20 +225,63 @@ function OpenFilterPanel() {
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [setFilterBarOpen]);
 
-  const flairs = useMemo(
-    () => (listed?.length ? listed : collectFlairs(filterSource?.posts || [])),
-    [listed, filterSource],
+  const flairs = useMemo(() => {
+    const postFlairs = collectFlairs(filterSource?.posts || []);
+    const extras: Array<{ raw: string; count: number; subs?: string[] }> = [];
+    if (listed?.length) {
+      for (const f of listed) {
+        extras.push({ raw: f.raw, count: f.count ?? 0, ...(flairSub ? { subs: [flairSub] } : {}) });
+      }
+    } else if (activeMultiSubs.length > 0) {
+      for (const sub of activeMultiSubs) {
+        const subList = subFlairs[sub];
+        if (!subList) continue;
+        for (const f of subList) extras.push({ raw: f.raw, count: f.count ?? 0, subs: [sub] });
+      }
+    }
+    const merged = extras.length > 0 ? collectFlairs(filterSource?.posts || [], extras) : postFlairs;
+    const map = new Map<string, FlairOption>();
+    for (const f of merged) map.set(f.key, f);
+    for (const raw of [...activeFlairFilters, ...excludedFlairFilters]) {
+      const k = flairKey(raw);
+      if (k && !map.has(k)) map.set(k, { key: k, label: raw, raw, count: 0 });
+    }
+    return Array.from(map.values());
+  }, [listed, flairSub, activeMultiSubs, subFlairs, filterSource, activeFlairFilters, excludedFlairFilters]);
+
+  const includedSet = useMemo(() => new Set(activeFlairFilters.map(flairKey)), [activeFlairFilters]);
+  const excludedSet = useMemo(() => new Set(excludedFlairFilters.map(flairKey)), [excludedFlairFilters]);
+  const needle = flairSearch.trim();
+  const searchedFlairs = useMemo(
+    () => searchFlairs(flairs, needle, allFlairs || needle ? 200 : FLAIRS_SHOWN + includedSet.size + excludedSet.size),
+    [flairs, needle, allFlairs, includedSet.size, excludedSet.size],
   );
-  const chosen = new Set(activeFlairFilters.map(flairKey));
-  const needle = flairSearch.trim().toLowerCase();
-  const matchingFlairs = needle ? flairs.filter((f) => f.key.includes(needle)) : flairs;
-  const shownFlairs =
-    allFlairs || needle
-      ? matchingFlairs
-      : matchingFlairs.filter((f, i) => i < FLAIRS_SHOWN || chosen.has(f.key));
+  const shownFlairs = useMemo(() => {
+    if (allFlairs || needle) return searchedFlairs;
+    const picked: typeof searchedFlairs = [];
+    const seen = new Set<string>();
+    for (const r of searchedFlairs) {
+      if (includedSet.has(r.option.key) || excludedSet.has(r.option.key)) {
+        picked.push(r);
+        seen.add(r.option.key);
+      }
+    }
+    for (const r of searchedFlairs) {
+      if (picked.length >= FLAIRS_SHOWN) break;
+      if (!seen.has(r.option.key)) {
+        picked.push(r);
+        seen.add(r.option.key);
+      }
+    }
+    return picked;
+  }, [allFlairs, needle, searchedFlairs, includedSet, excludedSet]);
+
   const matching = filterSource?.matching ?? 0;
   const nsfwHidden = settings.nsfwMode === 'hide';
   const folderRule = active ? ruleFromFilter(criteria, flairSub) : null;
+  const totalFlairSelections = includedSet.size + excludedSet.size;
+  const visualPresetActive = isVisualMediaPreset(mediaTypes);
+  const allTypesActive = mediaTypes.length === 0;
 
   return (
     <div className="fixed inset-0 z-40 flex justify-end md:pointer-events-none" data-testid="filter-panel">
@@ -297,6 +377,200 @@ function OpenFilterPanel() {
             )}
           </div>
 
+          <Group
+            title="Media types"
+            active={mediaTypes.length > 0}
+            aside={
+              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                {mediaTypes.length > 1 ? `${mediaTypes.length} combined` : 'Combine any'}
+              </span>
+            }
+          >
+            <Chip
+              active={allTypesActive}
+              neutral
+              onClick={() => setMediaPreset('all')}
+              data-testid="filter-media-all"
+            >
+              All
+            </Chip>
+            <Chip
+              active={visualPresetActive}
+              onClick={() => setMediaPreset(visualPresetActive ? 'all' : 'media')}
+              data-testid="filter-media-visual"
+            >
+              {visualPresetActive && <Check className="w-3 h-3" />}
+              All media
+            </Chip>
+            {ALL_MEDIA_TYPES.map((token: MediaTypeToken) => {
+              const selected = mediaTypes.includes(token);
+              return (
+                <Chip
+                  key={token}
+                  active={selected}
+                  onClick={() => toggleMediaType(token)}
+                  data-testid={`filter-media-${token}`}
+                >
+                  {selected && <Check className="w-3 h-3" />}
+                  {MEDIA_TYPE_LABELS[token]}
+                </Chip>
+              );
+            })}
+          </Group>
+
+          {(flairs.length > 0 || flairSub) && (
+            <Group
+              title={flairSub ? `Flairs in r/${flairSub}` : 'Flairs'}
+              active={totalFlairSelections > 0 || groupByFlair}
+              aside={
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setGroupByFlair(!groupByFlair)}
+                    aria-pressed={groupByFlair}
+                    className="text-[11px] font-semibold inline-flex items-center gap-1 hover:underline"
+                    style={{ color: groupByFlair ? 'var(--accent)' : 'var(--text-muted)' }}
+                  >
+                    <Layers className="w-3 h-3" />
+                    <span>{groupByFlair ? 'Grouped' : 'Group'}</span>
+                  </button>
+                  {totalFlairSelections > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFlairFilters([]);
+                        setExcludedFlairFilters([]);
+                      }}
+                      className="text-[11px] font-semibold hover:underline"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      Clear {totalFlairSelections}
+                    </button>
+                  )}
+                </div>
+              }
+            >
+              {/* Smart Search Input + Include / Exclude Mode Switch */}
+              <div className="w-full space-y-1.5">
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1 min-w-0">
+                    <Search
+                      className="w-3 h-3 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      style={{ color: needle ? 'var(--accent)' : 'var(--text-muted)' }}
+                    />
+                    <input
+                      type="search"
+                      value={flairSearch}
+                      onChange={(e) => setFlairSearch(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && shownFlairs[0]) {
+                          e.preventDefault();
+                          const f = shownFlairs[0].option;
+                          if (e.shiftKey || flairMode === 'exclude') toggleExcludeFlairFilter(f.raw);
+                          else toggleFlairFilter(f.raw);
+                        }
+                      }}
+                      placeholder={`Smart search ${flairs.length} flairs (typos, acronyms, r/sub)`}
+                      aria-label="Smart search flairs"
+                      data-testid="filter-panel-flair-search"
+                      className="w-full h-9 pl-7 pr-2.5 rounded-lg border text-sm md:text-xs outline-none focus:border-[var(--accent)]"
+                      style={fieldStyle}
+                    />
+                  </div>
+                  <div
+                    className="inline-flex rounded-lg border overflow-hidden shrink-0"
+                    style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setFlairMode('include')}
+                      aria-pressed={flairMode === 'include'}
+                      className="h-9 px-2 text-[11px] font-semibold transition-colors"
+                      style={{
+                        backgroundColor: flairMode === 'include' ? 'var(--accent-soft)' : 'transparent',
+                        color: flairMode === 'include' ? 'var(--accent)' : 'var(--text-muted)',
+                      }}
+                    >
+                      Include
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFlairMode('exclude')}
+                      aria-pressed={flairMode === 'exclude'}
+                      className="h-9 px-2 text-[11px] font-semibold border-l transition-colors"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: flairMode === 'exclude' ? 'rgba(239, 68, 68, 0.14)' : 'transparent',
+                        color: flairMode === 'exclude' ? '#f87171' : 'var(--text-muted)',
+                      }}
+                    >
+                      Exclude
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {shownFlairs.map(({ option: f, reason }) => {
+                const isInc = includedSet.has(f.key);
+                const isExc = excludedSet.has(f.key);
+                return (
+                  <Chip
+                    key={f.key}
+                    active={isInc || isExc}
+                    danger={isExc}
+                    onClick={(e) => {
+                      if (e.shiftKey || flairMode === 'exclude') toggleExcludeFlairFilter(f.raw);
+                      else toggleFlairFilter(f.raw);
+                    }}
+                    title={
+                      f.subs && f.subs.length > 0
+                        ? `${f.label} (${f.subs.slice(0, 3).map((s) => `r/${s}`).join(', ')})`
+                        : f.label
+                    }
+                  >
+                    {isInc && <Check className="w-3 h-3 shrink-0" />}
+                    {isExc && <Minus className="w-3 h-3 shrink-0" />}
+                    <span className={`truncate max-w-[190px] ${isExc ? 'line-through' : ''}`}>
+                      {f.label}
+                    </span>
+                    {f.count > 0 && (
+                      <span className="font-mono-tabular text-[10px] opacity-65">{f.count}</span>
+                    )}
+                    {needle && (reason === 'typo' || reason === 'synonym' || reason === 'acronym') && (
+                      <span className="text-[9.5px] opacity-70">· {reason === 'typo' ? 'fuzzy' : reason}</span>
+                    )}
+                  </Chip>
+                );
+              })}
+
+              {!allFlairs && !needle && flairs.length > shownFlairs.length && (
+                <button
+                  type="button"
+                  onClick={() => setAllFlairs(true)}
+                  className="min-h-[30px] px-2 text-xs font-semibold hover:underline"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  Show all {flairs.length}
+                </button>
+              )}
+              {flairSub && !listed && (
+                <span className="min-h-[30px] flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <Loader2 className="w-3 h-3 animate-spin" /> Looking for more flairs
+                </span>
+              )}
+              {listed && flairs.length === 0 && (
+                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  This subreddit does not use flairs.
+                </span>
+              )}
+              {needle && searchedFlairs.length === 0 && (
+                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  No flair matched "{needle}".
+                </span>
+              )}
+            </Group>
+          )}
+
           <Group title="NSFW" active={nsfwFilter !== 'all'}>
             {RATINGS.map((r) => (
               <Chip
@@ -324,72 +598,6 @@ function OpenFilterPanel() {
             )}
           </Group>
 
-          {(flairs.length > 0 || flairSub) && (
-            <Group
-              title={flairSub ? `Flairs in r/${flairSub}` : 'Flairs'}
-              active={chosen.size > 0}
-              aside={
-                chosen.size > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => setFlairFilters([])}
-                    className="text-[11px] font-semibold hover:underline"
-                    style={{ color: 'var(--accent)' }}
-                  >
-                    Clear {chosen.size}
-                  </button>
-                ) : (
-                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    Pick one or more
-                  </span>
-                )
-              }
-            >
-              {flairs.length > 12 && (
-                <input
-                  type="search"
-                  value={flairSearch}
-                  onChange={(e) => setFlairSearch(e.target.value)}
-                  placeholder={`Find in ${flairs.length} flairs`}
-                  aria-label="Find a flair"
-                  className="w-full h-9 px-3 rounded-lg border text-sm md:text-xs outline-none focus:border-[var(--accent)]"
-                  style={fieldStyle}
-                />
-              )}
-              {shownFlairs.map((f) => (
-                <Chip key={f.key} active={chosen.has(f.key)} onClick={() => toggleFlairFilter(f.raw)}>
-                  {chosen.has(f.key) && <Check className="w-3 h-3" />}
-                  <span className="truncate max-w-[220px]">{f.label}</span>
-                </Chip>
-              ))}
-              {shownFlairs.length < matchingFlairs.length && (
-                <button
-                  type="button"
-                  onClick={() => setAllFlairs(true)}
-                  className="min-h-[30px] px-2 text-xs font-semibold hover:underline"
-                  style={{ color: 'var(--accent)' }}
-                >
-                  Show all {matchingFlairs.length}
-                </button>
-              )}
-              {flairSub && !listed && (
-                <span className="min-h-[30px] flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  <Loader2 className="w-3 h-3 animate-spin" /> Looking for more flairs
-                </span>
-              )}
-              {listed && flairs.length === 0 && (
-                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  This subreddit does not use flairs.
-                </span>
-              )}
-              {needle && matchingFlairs.length === 0 && (
-                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  No flair called "{flairSearch.trim()}".
-                </span>
-              )}
-            </Group>
-          )}
-
           {section === 'feed' && (sortMode === 'top' || sortMode === 'controversial') && (
             <Group title={sortMode === 'top' ? 'Top posts from' : 'Controversial posts from'}>
               {TIMES.map((t) => (
@@ -399,14 +607,6 @@ function OpenFilterPanel() {
               ))}
             </Group>
           )}
-
-          <Group title="Type" active={mediaFilter !== 'all'}>
-            {TYPES.map((t) => (
-              <Chip key={t.id} active={mediaFilter === t.id} neutral={t.id === 'all'} onClick={() => setMediaFilter(t.id)}>
-                {t.label}
-              </Chip>
-            ))}
-          </Group>
 
           <Group title="Video length" active={durationFilter !== 'all' || hasSoundOnly}>
             {LENGTHS.map((d) => (
@@ -451,6 +651,29 @@ function OpenFilterPanel() {
               }
             />
           </Group>
+
+          {sweptReadIds.size > 0 && (
+            <div
+              className="p-2.5 rounded-xl border flex items-center justify-between gap-2 text-xs"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
+            >
+              <span style={{ color: 'var(--text-secondary)' }}>
+                <strong className="font-mono-tabular" style={{ color: 'var(--text-primary)' }}>
+                  {sweptReadIds.size}
+                </strong>{' '}
+                read post{sweptReadIds.size === 1 ? '' : 's'} hidden
+              </span>
+              <button
+                type="button"
+                onClick={restoreSweptReadPosts}
+                className="px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+              >
+                <Eye className="w-3 h-3" />
+                <span>Restore</span>
+              </button>
+            </div>
+          )}
 
           {settings.enableFilterPresets && (active || filterPresets.length > 0) && (
             <Group title="Saved filters">
@@ -584,8 +807,9 @@ export function ActiveFilterLine() {
     setInlineQuery,
     excludeWords,
     setExcludeWords,
-    mediaFilter,
-    setMediaFilter,
+    mediaTypes,
+    toggleMediaType,
+    setMediaPreset,
     minScore,
     setMinScore,
     hasSoundOnly,
@@ -595,42 +819,87 @@ export function ActiveFilterLine() {
     nsfwFilter,
     setNsfwFilter,
     activeFlairFilters,
+    excludedFlairFilters,
+    groupByFlair,
     toggleFlairFilter,
+    toggleExcludeFlairFilter,
+    setGroupByFlair,
+    sweptReadIds,
+    restoreSweptReadPosts,
   } = useViewerStore();
   const { active } = usePostFilter();
-  if (!active || filterBarOpen) return null;
+  const hasAnything = active || groupByFlair || sweptReadIds.size > 0;
+  if (!hasAnything || filterBarOpen) return null;
 
   const labelOf = <T,>(list: Array<{ id: T; label: string }>, id: T) => list.find((x) => x.id === id)?.label || '';
-  const items: Array<{ label: string; remove: () => void }> = [];
-  if (inlineQuery.trim()) items.push({ label: `"${inlineQuery.trim()}"`, remove: () => setInlineQuery('') });
-  if (nsfwFilter !== 'all') items.push({ label: labelOf(RATINGS, nsfwFilter), remove: () => setNsfwFilter('all') });
-  for (const f of collectFlairs([], activeFlairFilters.map((raw) => ({ raw, count: 0 })))) {
-    items.push({ label: f.label, remove: () => toggleFlairFilter(f.raw) });
+  const items: Array<{ key: string; label: string; danger?: boolean; remove: () => void }> = [];
+  if (inlineQuery.trim()) {
+    items.push({ key: 'q', label: `"${inlineQuery.trim()}"`, remove: () => setInlineQuery('') });
   }
-  if (mediaFilter !== 'all') items.push({ label: labelOf(TYPES, mediaFilter), remove: () => setMediaFilter('all') });
-  if (durationFilter !== 'all') items.push({ label: labelOf(LENGTHS, durationFilter), remove: () => setDurationFilter('all') });
-  if (hasSoundOnly) items.push({ label: 'Has sound', remove: () => setHasSoundOnly(false) });
-  if (minScore > 0) items.push({ label: `Score ${minScore.toLocaleString()}+`, remove: () => setMinScore(0) });
-  if (excludeWords.trim()) items.push({ label: `Not "${excludeWords.trim()}"`, remove: () => setExcludeWords('') });
+  if (nsfwFilter !== 'all') {
+    items.push({ key: 'nsfw', label: labelOf(RATINGS, nsfwFilter), remove: () => setNsfwFilter('all') });
+  }
+  for (const f of collectFlairs([], activeFlairFilters.map((raw) => ({ raw, count: 0 })))) {
+    items.push({ key: `inc:${f.key}`, label: f.label, remove: () => toggleFlairFilter(f.raw) });
+  }
+  for (const f of collectFlairs([], excludedFlairFilters.map((raw) => ({ raw, count: 0 })))) {
+    items.push({
+      key: `exc:${f.key}`,
+      label: `Not: ${f.label}`,
+      danger: true,
+      remove: () => toggleExcludeFlairFilter(f.raw),
+    });
+  }
+  if (groupByFlair) {
+    items.push({ key: 'grp', label: 'Grouped by flair', remove: () => setGroupByFlair(false) });
+  }
+  if (isVisualMediaPreset(mediaTypes)) {
+    items.push({ key: 'media-visual', label: 'All media', remove: () => setMediaPreset('all') });
+  } else {
+    for (const token of mediaTypes) {
+      items.push({
+        key: `mt:${token}`,
+        label: MEDIA_TYPE_LABELS[token],
+        remove: () => toggleMediaType(token),
+      });
+    }
+  }
+  if (durationFilter !== 'all') {
+    items.push({ key: 'dur', label: labelOf(LENGTHS, durationFilter), remove: () => setDurationFilter('all') });
+  }
+  if (hasSoundOnly) {
+    items.push({ key: 'snd', label: 'Has sound', remove: () => setHasSoundOnly(false) });
+  }
+  if (minScore > 0) {
+    items.push({ key: 'score', label: `Score ${minScore.toLocaleString()}+`, remove: () => setMinScore(0) });
+  }
+  if (excludeWords.trim()) {
+    items.push({ key: 'excl', label: `Not "${excludeWords.trim()}"`, remove: () => setExcludeWords('') });
+  }
 
   return (
     <div className="flex items-center gap-1.5 flex-wrap" data-testid="active-filters">
-      <button
-        type="button"
-        onClick={() => setFilterBarOpen(true)}
-        className="min-h-[30px] pr-1 text-xs font-semibold inline-flex items-center gap-1.5 hover:underline"
-        style={{ color: 'var(--accent)' }}
-      >
-        <Filter className="w-3.5 h-3.5" /> Filtered
-      </button>
+      {items.length > 0 && (
+        <button
+          type="button"
+          onClick={() => setFilterBarOpen(true)}
+          className="min-h-[30px] pr-1 text-xs font-semibold inline-flex items-center gap-1.5 hover:underline"
+          style={{ color: 'var(--accent)' }}
+        >
+          <Filter className="w-3.5 h-3.5" /> Filtered
+        </button>
+      )}
       {items.map((item) => (
         <button
-          key={item.label}
+          key={item.key}
           type="button"
           onClick={item.remove}
           aria-label={`Remove filter ${item.label}`}
           className="min-h-[30px] max-w-[220px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5"
-          style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+          style={{
+            backgroundColor: item.danger ? 'rgba(239, 68, 68, 0.12)' : 'var(--accent-soft)',
+            color: item.danger ? '#f87171' : 'var(--accent)',
+          }}
         >
           <span className="truncate">{item.label}</span>
           <X className="w-3 h-3 shrink-0" />
@@ -644,6 +913,18 @@ export function ActiveFilterLine() {
           style={{ color: 'var(--text-secondary)' }}
         >
           Clear all
+        </button>
+      )}
+      {sweptReadIds.size > 0 && (
+        <button
+          type="button"
+          onClick={restoreSweptReadPosts}
+          data-testid="restore-swept-read-btn"
+          className="min-h-[30px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 hover:bg-[var(--bg-hover)]"
+          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <Eye className="w-3 h-3" style={{ color: 'var(--accent)' }} />
+          <span>Restore {sweptReadIds.size} hidden read</span>
         </button>
       )}
     </div>

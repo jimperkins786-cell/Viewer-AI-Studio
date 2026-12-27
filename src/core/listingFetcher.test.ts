@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildSourceListingPath,
   createLimiter,
   createListingFetcher,
   FIRST_PAGE_CURSOR,
@@ -11,7 +12,7 @@ import type { RedditPost } from './types';
 
 function setup(
   listings: Record<string, string[]>,
-  opts: { delay?: (path: string) => number; fail?: (path: string) => boolean; budget?: number } = {},
+  opts: { delay?: (path: string) => number; fail?: (path: string) => boolean | string; budget?: number } = {},
 ) {
   const calls: string[] = [];
   const store = new Map<string, CachedListing>();
@@ -19,9 +20,12 @@ function setup(
     requestJson: async (path) => {
       calls.push(path);
       await new Promise((r) => setTimeout(r, opts.delay?.(path) ?? 0));
-      if (opts.fail?.(path)) throw new Error('boom');
+      const f = opts.fail?.(path);
+      if (f) throw new Error(typeof f === 'string' ? f : 'boom');
       const url = new URL(path, 'https://x');
-      const subs = decodeURIComponent(url.pathname.split('/')[2]).split('+');
+      const segs = url.pathname.split('/').filter(Boolean);
+      const isUser = segs[0] === 'user';
+      const subs = isUser ? [`u_${decodeURIComponent(segs[1])}`] : decodeURIComponent(segs[1]).split('+');
       const limit = Number(url.searchParams.get('limit'));
       const all = subs.length > 1 ? listings[subs.join('+')] : listings[subs[0]];
       const after = url.searchParams.get('after');
@@ -61,6 +65,7 @@ test('a larger page already loaded answers a smaller request, and asking twice s
   assert.equal(calls.length, 1);
   assert.equal(a.postsBySub.cats.length, 100);
   assert.equal(b.cursorsBySub.cats, 't3_cats_99');
+  assert.deepEqual(a.soloSubs, ['cats']);
   const next = await fetchListings({ ...base, limit: 100, cursors: { cats: 't3_cats_99' } });
   assert.equal(next.postsBySub.cats[0].id, 'cats_100');
   assert.deepEqual(next.exhaustedSubs, ['cats']);
@@ -87,13 +92,63 @@ test('the deadline waits for something to show', async () => {
   assert.equal(res.postsBySub.slow.length, 3);
 });
 
-test('a shared request leaves each sub able to continue alone from its last post', async () => {
+test('minArrivals resolves early as soon as enough fast sources arrive while deferring slow ones', async () => {
+  const { fetchListings } = setup(
+    { f1: ids('f1', 4), f2: ids('f2', 4), slow: ids('slow', 4) },
+    { delay: (p) => (p.includes('slow') ? 140 : 2) },
+  );
+  const res = await fetchListings({
+    subs: ['f1', 'f2', 'slow'],
+    sort: 'top',
+    t: 'all',
+    minArrivals: 2,
+    softDeadlineMs: 1000,
+  });
+  assert.equal(res.postsBySub.f1.length, 4);
+  assert.equal(res.postsBySub.f2.length, 4);
+  assert.deepEqual(res.deferredSubs, ['slow']);
+});
+
+test('explicit median-matched grouping leaves starved subs ready for solo page-1 follow-up without inventing cursors', async () => {
   const shared = ['a_0', 'b_0', 'a_1', ...Array.from({ length: 97 }, (_, i) => `a_${i + 2}`), 'a_200'];
   const { fetchListings } = setup({ 'a+b+c': shared });
-  const res = await fetchListings({ subs: ['a', 'b', 'c'], sort: 'top', t: 'all', groupSize: 3 });
-  assert.equal(res.cursorsBySub.b, 't3_b_0');
+  const res = await fetchListings({
+    subs: ['a', 'b', 'c'],
+    sort: 'top',
+    t: 'all',
+    groupSize: 3,
+    medians: { a: 100, b: 100, c: 100 },
+  });
+  // Never synthesizes fake cursors; subs without solo fetch keep FIRST_PAGE_CURSOR so solo follow-up works
   assert.equal(res.cursorsBySub.c, FIRST_PAGE_CURSOR);
   assert.equal(res.postsBySub.a.length, 99);
+});
+
+test('followed users (u_name) route to /user/{name}/submitted and never mix into /r/ multi-paths', async () => {
+  const path = buildSourceListingPath('u_SrGrafo', 'top', 'all', null, 100);
+  assert.ok(path.startsWith('/user/SrGrafo/submitted?'));
+  assert.ok(path.includes('sort=top'));
+  assert.ok(path.includes('t=all'));
+
+  const { fetchListings, calls } = setup({ u_artist: ids('art', 4), pics: ids('pics', 4) });
+  const res = await fetchListings({ subs: ['u_artist', 'pics'], sort: 'top', t: 'all' });
+  assert.ok(calls.some((c) => c.startsWith('/user/artist/submitted')));
+  assert.equal(res.postsBySub.u_artist.length, 4);
+  assert.equal(res.postsBySub.pics.length, 4);
+});
+
+test('solo 403/404 dead-end sources are cached so repeated calls do not burn budget', async () => {
+  const { fetchListings, calls } = setup(
+    { banned: [] },
+    { fail: () => '404 Not Found' },
+  );
+  const first = await fetchListings({ subs: ['banned'], sort: 'top', t: 'all' });
+  assert.ok(first.exhaustedSubs.includes('banned'));
+  assert.equal(calls.length, 1);
+
+  const second = await fetchListings({ subs: ['banned'], sort: 'top', t: 'all' });
+  assert.ok(second.exhaustedSubs.includes('banned'));
+  assert.equal(calls.length, 1, 'cached dead end should not trigger another upstream request');
 });
 
 test('combined feeds report the order Reddit listed them in', async () => {
@@ -116,13 +171,22 @@ test('one failing sub is reported without losing the others; sample posts only w
   assert.notEqual(paging.source, 'seed', 'never mix sample posts into a real feed');
 });
 
-test('subs share requests by size only when there are too many for the budget', () => {
-  assert.equal(planListingGroups(['a', 'b'], 1, 300).length, 2);
-  const many = Array.from({ length: 100 }, (_, i) => `s${i}`);
-  const medians = Object.fromEntries(many.map((s, i) => [s, i]));
-  const groups = planListingGroups(many, 1, 75, medians);
-  assert.equal(groups.length, 50);
-  assert.deepEqual(groups[0], ['s99', 's98']);
+test('planListingGroups runs solo by default and only groups similar-median subs when explicitly requested', () => {
+  const many = Array.from({ length: 10 }, (_, i) => `s${i}`);
+  // Default groupSize = 1 -> strictly solo so mega-subs never starve small subs
+  assert.equal(planListingGroups(many, 1, 75).length, 10);
+
+  // Explicit groupSize = 2 with known similar medians groups only comparable subs (within 3x)
+  const groups = planListingGroups(['mega', 'tiny', 'mid1', 'mid2', 'u_creator'], 2, 300, {
+    mega: 50000,
+    mid1: 120,
+    mid2: 100,
+    tiny: 10,
+  });
+  assert.ok(groups.some((g) => g.length === 2 && g.includes('mid1') && g.includes('mid2')));
+  assert.ok(groups.some((g) => g.length === 1 && g[0] === 'mega'));
+  assert.ok(groups.some((g) => g.length === 1 && g[0] === 'tiny'));
+  assert.ok(groups.some((g) => g.length === 1 && g[0] === 'u_creator'));
 });
 
 test('limiter never runs more than its size at once', async () => {

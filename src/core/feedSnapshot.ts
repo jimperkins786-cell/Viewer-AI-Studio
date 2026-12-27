@@ -53,6 +53,11 @@ export function mergeListings(
   let position = Object.keys(nativeOrder).length;
   const arrived: string[] = [];
 
+  const soloSet =
+    'soloSubs' in resp && Array.isArray(resp.soloSubs)
+      ? new Set(resp.soloSubs.map(normalizeSubKey))
+      : null;
+
   for (const [rawKey, posts] of Object.entries(resp.postsBySub)) {
     const key = normalizeSubKey(rawKey);
     const known = new Set(postsBySub[key]);
@@ -67,8 +72,12 @@ export function mergeListings(
       }
     }
     postsBySub[key] = list;
-    const scores = list.slice(0, 25).map((id) => Math.max(0, nextEntities[id]?.score ?? 0));
-    if (scores.length > 0) medians[key] = Math.floor(computeMedian(scores));
+    // Never save a median from a grouped fetch — only solo fetches give an unbiased sub distribution
+    const isSoloSource = !opts.home && (!soloSet || soloSet.has(key));
+    if (isSoloSource && list.length >= 10) {
+      const scores = list.slice(0, 25).map((id) => Math.max(0, nextEntities[id]?.score ?? 0));
+      if (scores.length >= 10) medians[key] = Math.floor(computeMedian(scores));
+    }
   }
 
   const isListing = 'cursorsBySub' in resp;

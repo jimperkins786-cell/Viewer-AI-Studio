@@ -258,14 +258,14 @@ html[data-radius="soft"] {
 
 /* Auto-fit layout: space the card's own header and actions take, and the narrowest a card gets */
 [data-layout='autofit'] {
-  --autofit-chrome: 128px;
-  --autofit-min: 320px;
+  --autofit-chrome: 116px;
+  --autofit-min: 280px;
   --autofit-text: 780px;
 }
 @media (min-width: 768px) {
   [data-layout='autofit'] {
-    --autofit-chrome: 190px;
-    --autofit-min: 400px;
+    --autofit-chrome: 142px;
+    --autofit-min: 360px;
   }
 }
 

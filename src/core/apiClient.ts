@@ -53,8 +53,11 @@ export interface PostsApiResponse {
   errorsBySub: Record<string, string>;
   source: 'reddit-oauth' | 'reddit-app' | 'seed';
   rateLimitRemaining?: number;
+  rateLimitResetAt?: number;
   /** Still loading when the soft deadline passed; asking again picks them up. */
   deferredSubs?: string[];
+  /** Sources fetched solo (safe to trust for medians & exhaustion). */
+  soloSubs?: string[];
   /** Reddit's own order across subs, for feeds shown without balancing. */
   listingOrder?: string[];
 }
@@ -80,6 +83,7 @@ export interface HomeApiResponse {
   after: string | null;
   source: 'reddit-oauth' | 'reddit-app' | 'seed';
   rateLimitRemaining?: number;
+  rateLimitResetAt?: number;
 }
 
 export interface CommentsApiResponse {
@@ -259,13 +263,14 @@ export const apiClient = {
     combined?: boolean;
     groupSize?: number;
     softDeadlineMs?: number;
+    minArrivals?: number;
   }): Promise<PostsApiResponse> {
     if (isNativeCapacitor()) return getNativeRedditClient().fetchPosts(params);
     const qs = new URLSearchParams({
       subs: params.subs.join(','),
       sort: params.sort,
       t: params.t,
-      limit: String(params.limit ?? 50),
+      limit: String(params.limit ?? 100),
     });
     if (params.cursors && Object.keys(params.cursors).length > 0) {
       qs.set('cursors', JSON.stringify(params.cursors));
@@ -277,6 +282,7 @@ export const apiClient = {
     if (params.combined) qs.set('combined', '1');
     if (params.groupSize && params.groupSize > 1) qs.set('group', String(params.groupSize));
     if (params.softDeadlineMs) qs.set('deadline', String(params.softDeadlineMs));
+    if (params.minArrivals && params.minArrivals > 0) qs.set('minArrivals', String(params.minArrivals));
     return jsonFetch<PostsApiResponse>(`/api/posts?${qs.toString()}`);
   },
 

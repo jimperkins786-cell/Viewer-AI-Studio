@@ -1,3 +1,4 @@
+import { makeSessionKey, orderByFeedSession } from '../core/feedSession';
 import { applyHygieneFilters, applyReverseAndAnchorOrder } from '../core/qolLogic';
 import {
   hasActivePostFilter,
@@ -26,25 +27,40 @@ export function filterCriteriaOf(st: ViewerStoreState): PostFilterCriteria {
     includeWords: st.inlineQuery,
     excludeWords: st.excludeWords,
     mediaFilter: st.mediaFilter,
+    mediaTypes: st.mediaTypes,
     minScore: st.minScore,
     hasSoundOnly: st.hasSoundOnly,
     durationFilter: st.durationFilter,
     nsfwFilter: st.nsfwFilter,
     flairs: st.activeFlairFilters,
+    excludedFlairs: st.excludedFlairFilters,
   };
 }
 
 /** Names what a background search was for, so its results are not mixed into another filter. */
 export function filterScopeKey(st: ViewerStoreState): string {
+  const mediaKey = st.mediaTypes.length > 0 ? [...st.mediaTypes].sort().join(',') : st.mediaFilter;
   return [
     st.activeSubreddit || st.activeFeedId,
     st.sortMode,
     st.timeWindow,
     st.inlineQuery.trim().toLowerCase(),
-    st.mediaFilter,
+    st.excludeWords.trim().toLowerCase(),
+    mediaKey,
+    st.minScore,
+    st.hasSoundOnly ? 'sound' : '',
+    st.durationFilter,
     st.nsfwFilter,
     st.activeFlairFilters.join(','),
+    st.excludedFlairFilters.join(','),
   ].join('|');
+}
+
+/** Deterministic session key for the currently open feed, sort, algorithm, and seed. */
+export function activeFeedSessionKey(st: ViewerStoreState): string {
+  const scope = st.activeSubreddit ? `r/${st.activeSubreddit}` : st.activeFeedId;
+  const seed = st.algorithmSeeds[`${scope}:${st.algorithm}`] || 1;
+  return makeSessionKey(scope, st.sortMode, st.timeWindow, st.algorithm, seed);
 }
 
 export interface FeedRanking {
@@ -65,12 +81,16 @@ export function rankFeed(st: ViewerStoreState): FeedRanking {
   const isGlobal =
     !st.activeSubreddit && (st.activeFeedId === 'global-popular' || st.activeFeedId === 'global-all');
   const seed = st.algorithmSeeds[`${st.activeSubreddit ? `r/${st.activeSubreddit}` : st.activeFeedId}:${st.algorithm}`];
+  const sessionKey = activeFeedSessionKey(st);
+  const session = st.feedSessions[sessionKey];
+  const deckOffset = st.algorithm === 'round-robin' ? (session?.deckPos || 0) : 0;
 
   return memoRanking(
     [
       st.postsBySub, st.entities, st.nativeOrder, st.activeFeedId, st.activeSubreddit, st.feeds,
-      st.account.subscribedSubs, st.settings.mutedSubreddits, st.sortMode, st.algorithm,
-      st.weightsBySub, seed, supplement,
+      st.account.subscribedSubs, st.followedUsers, st.settings.mutedSubreddits, st.sortMode,
+      st.timeWindow, st.algorithm, st.weightsBySub, st.historicalMedians, seed, deckOffset,
+      st.algorithm === 'zscore' ? st.readPostIds : null, supplement,
     ],
     () => {
       const activeSubs = isNativeHome || isGlobal
@@ -106,9 +126,13 @@ export function rankFeed(st: ViewerStoreState): FeedRanking {
       const sources = st.entities;
       const ranked = rankEqualizedPosts(postsMap, {
         sortMode: st.sortMode,
+        timeWindow: st.timeWindow,
         algorithm: st.algorithm,
         weightsBySub: st.weightsBySub,
+        historicalMedians: st.historicalMedians,
+        readIds: st.readPostIds,
         seed,
+        deckOffset,
         nativeOrder: st.nativeOrder,
       }).map((post) => {
         // Unchanged posts keep their object, so their cards do not have to be drawn again
@@ -132,14 +156,15 @@ export function rankedFeedPosts(st: ViewerStoreState): RankedPost[] {
   const { ranked } = rankFeed(st);
   const s = st.settings;
   const keepsPlace = !st.reverseOrder;
+  const session = keepsPlace ? st.feedSessions[activeFeedSessionKey(st)] || null : null;
   return memoFiltered(
     [
-      ranked, keepsPlace ? st.lockedOrderIds : null, st.sweptReadIds, s.nsfwMode, s.hideRead,
+      ranked, session, keepsPlace ? st.lockedOrderIds : null, st.sweptReadIds, s.nsfwMode, s.hideRead,
       s.hideRead ? st.readPostIds : null, s.hideTextOnlyPosts, s.mutedKeywords, s.mutedDomains,
       s.suppressCrossSessionDupes, s.reduceSpamFloods, s.enableReverseScroll, st.subFilter,
-      st.activeFlairFilters, st.nsfwFilter, st.inlineQuery, st.excludeWords, st.mediaFilter,
-      st.minScore, st.hasSoundOnly, st.durationFilter, st.mutedUsers, st.viewedMediaUrls,
-      st.reverseOrder, st.windowAnchor, st.anchorClimbActive,
+      st.activeFlairFilters, st.excludedFlairFilters, st.nsfwFilter, st.inlineQuery, st.excludeWords,
+      st.mediaFilter, st.mediaTypes, st.minScore, st.hasSoundOnly, st.durationFilter, st.mutedUsers,
+      st.viewedMediaUrls, st.reverseOrder, st.windowAnchor, st.anchorClimbActive,
       st.hasSoundOnly || st.durationFilter !== 'all' ? st.videoFactsVersion : 0,
     ],
     () => {
@@ -147,7 +172,11 @@ export function rankedFeedPosts(st: ViewerStoreState): RankedPost[] {
       const mutedDom = s.mutedDomains.map((d) => d.toLowerCase()).filter(Boolean);
       const criteria = filterCriteriaOf(st);
       const subFilter = st.subFilter ? normalizeSubKey(st.subFilter) : null;
-      const ordered = keepsPlace ? mergeFrozenPrefix(st.lockedOrderIds, ranked) : ranked;
+      const ordered = !keepsPlace
+        ? ranked
+        : session && session.committed.length > 0
+          ? orderByFeedSession(session, ranked)
+          : mergeFrozenPrefix(st.lockedOrderIds, ranked);
 
       const matching = ordered.filter((p) => {
         if (p.hidden || st.sweptReadIds.has(p.id)) return false;

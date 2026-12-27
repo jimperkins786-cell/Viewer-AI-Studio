@@ -1,17 +1,54 @@
 import { flairKey } from './flairs';
 import { hasSound, videoLength } from './videoFacts';
-import type { MediaFilter, NsfwFilter, RedditPost, SortMode, VideoDurationFilter } from './types';
+import type {
+  MediaFilter,
+  MediaTypeToken,
+  NsfwFilter,
+  RedditPost,
+  SortMode,
+  VideoDurationFilter,
+} from './types';
+
+export const ALL_MEDIA_TYPES: readonly MediaTypeToken[] = [
+  'photos',
+  'gifs',
+  'videos',
+  'galleries',
+  'comics',
+  'text',
+];
+
+export const VISUAL_MEDIA_TYPES: readonly MediaTypeToken[] = [
+  'photos',
+  'gifs',
+  'videos',
+  'galleries',
+  'comics',
+];
+
+export const MEDIA_TYPE_LABELS: Record<MediaTypeToken, string> = {
+  photos: 'Photos',
+  gifs: 'GIFs',
+  videos: 'Videos',
+  galleries: 'Galleries',
+  comics: 'Comics',
+  text: 'Text / Links',
+};
 
 export interface PostFilterCriteria {
   includeWords: string;
   excludeWords: string;
   mediaFilter: MediaFilter;
+  /** Combinable media types (OR logic). When present and non-empty, supersedes legacy `mediaFilter`. */
+  mediaTypes?: MediaTypeToken[];
   minScore: number;
   hasSoundOnly?: boolean;
   durationFilter?: VideoDurationFilter;
   nsfwFilter?: NsfwFilter;
   /** Flair names; a post matches if it carries any of them. */
   flairs?: string[];
+  /** Flair names to hide; a post carrying any of them is excluded. */
+  excludedFlairs?: string[];
 }
 
 export interface ParsedKeywordQuery {
@@ -97,6 +134,112 @@ export function isComicPost(post: RedditPost): boolean {
   return false;
 }
 
+/** Distinguishes animated GIF / silent looping GIF-clips from regular videos. */
+export function isGifPost(post: RedditPost): boolean {
+  if (post.mediaKind === 'gif') return true;
+  if (post.mediaKind === 'video' && Boolean(post.video?.isGif) && !post.video?.hasAudio) return true;
+  return false;
+}
+
+/** Converts legacy single-value `MediaFilter` into canonical combinable `MediaTypeToken[]`. */
+export function mediaTypesFromLegacy(mediaFilter?: MediaFilter): MediaTypeToken[] {
+  switch (mediaFilter) {
+    case 'media':
+      return [...VISUAL_MEDIA_TYPES];
+    case 'images':
+      return ['photos'];
+    case 'galleries':
+      return ['galleries'];
+    case 'video':
+      return ['videos', 'gifs'];
+    case 'comics':
+      return ['comics'];
+    case 'text':
+      return ['text'];
+    case 'all':
+    default:
+      return [];
+  }
+}
+
+/** Resolves effective combinable media types from either `mediaTypes` or legacy `mediaFilter`. */
+export function normalizeMediaTypes(
+  mediaTypes?: readonly MediaTypeToken[],
+  legacyMediaFilter?: MediaFilter,
+): MediaTypeToken[] {
+  if (Array.isArray(mediaTypes)) {
+    const valid = new Set(ALL_MEDIA_TYPES);
+    const deduped = Array.from(new Set(mediaTypes.filter((t): t is MediaTypeToken => valid.has(t))));
+    // Selecting all 6 types is equivalent to "All" (no filter)
+    if (deduped.length >= ALL_MEDIA_TYPES.length) return [];
+    if (deduped.length > 0) return deduped;
+  }
+  return mediaTypesFromLegacy(legacyMediaFilter);
+}
+
+/** Maps combinable media types back to a best-fit legacy `MediaFilter` for older clients/sync. */
+export function toLegacyMediaFilter(mediaTypes: readonly MediaTypeToken[]): MediaFilter {
+  const norm = normalizeMediaTypes(mediaTypes);
+  if (norm.length === 0) return 'all';
+  if (norm.length === 1) {
+    const only = norm[0];
+    if (only === 'photos') return 'images';
+    if (only === 'gifs' || only === 'videos') return 'video';
+    return only;
+  }
+  const set = new Set(norm);
+  if (set.size === 2 && set.has('videos') && set.has('gifs')) return 'video';
+  if (VISUAL_MEDIA_TYPES.every((t) => set.has(t)) && !set.has('text')) return 'media';
+  return 'media';
+}
+
+export function isVisualMediaPreset(mediaTypes: readonly MediaTypeToken[]): boolean {
+  const norm = normalizeMediaTypes(mediaTypes);
+  if (norm.length !== VISUAL_MEDIA_TYPES.length) return false;
+  const set = new Set(norm);
+  return VISUAL_MEDIA_TYPES.every((t) => set.has(t));
+}
+
+export function toggleMediaTypeToken(
+  current: readonly MediaTypeToken[],
+  token: MediaTypeToken,
+): MediaTypeToken[] {
+  const set = new Set(normalizeMediaTypes(current));
+  if (set.has(token)) set.delete(token);
+  else set.add(token);
+  if (set.size >= ALL_MEDIA_TYPES.length) return [];
+  return ALL_MEDIA_TYPES.filter((t) => set.has(t));
+}
+
+export function matchesSingleMediaType(post: RedditPost, token: MediaTypeToken): boolean {
+  switch (token) {
+    case 'photos':
+      return post.mediaKind === 'image';
+    case 'gifs':
+      return isGifPost(post);
+    case 'videos':
+      return (post.mediaKind === 'video' || post.mediaKind === 'embed') && !isGifPost(post);
+    case 'galleries':
+      return post.mediaKind === 'gallery';
+    case 'comics':
+      return isComicPost(post);
+    case 'text':
+      return post.mediaKind === 'self' || post.mediaKind === 'link';
+    default:
+      return true;
+  }
+}
+
+export function matchesMediaTypes(
+  post: RedditPost,
+  mediaTypes?: readonly MediaTypeToken[],
+  legacyMediaFilter: MediaFilter = 'all',
+): boolean {
+  const active = normalizeMediaTypes(mediaTypes, legacyMediaFilter);
+  if (active.length === 0) return true;
+  return active.some((token) => matchesSingleMediaType(post, token));
+}
+
 export function matchesMediaFilter(post: RedditPost, mediaFilter: MediaFilter): boolean {
   switch (mediaFilter) {
     case 'all':
@@ -129,7 +272,9 @@ function parseCached(include: string, exclude: string): ParsedKeywordQuery {
 }
 
 export function matchesPostFilter(post: RedditPost, criteria: PostFilterCriteria): boolean {
-  if (!matchesMediaFilter(post, criteria.mediaFilter)) {
+  if (criteria.mediaTypes && criteria.mediaTypes.length > 0) {
+    if (!matchesMediaTypes(post, criteria.mediaTypes)) return false;
+  } else if (!matchesMediaFilter(post, criteria.mediaFilter)) {
     return false;
   }
   if (criteria.minScore > 0 && post.score < criteria.minScore) {
@@ -148,9 +293,13 @@ export function matchesPostFilter(post: RedditPost, criteria: PostFilterCriteria
 
   if (criteria.nsfwFilter === 'only' && !post.over18) return false;
   if (criteria.nsfwFilter === 'sfw' && post.over18) return false;
+
+  const postFlairKey = flairKey(post.flairText);
+  if (criteria.excludedFlairs && criteria.excludedFlairs.length > 0 && postFlairKey) {
+    if (criteria.excludedFlairs.some((f) => flairKey(f) === postFlairKey)) return false;
+  }
   if (criteria.flairs && criteria.flairs.length > 0) {
-    const key = flairKey(post.flairText);
-    if (!key || !criteria.flairs.some((f) => flairKey(f) === key)) return false;
+    if (!postFlairKey || !criteria.flairs.some((f) => flairKey(f) === postFlairKey)) return false;
   }
 
   const parsed = parseCached(criteria.includeWords, criteria.excludeWords);
@@ -178,12 +327,14 @@ export function countActivePostFilters(criteria: PostFilterCriteria): number {
   let count = 0;
   if (criteria.includeWords.trim()) count += 1;
   if (criteria.excludeWords.trim()) count += 1;
-  if (criteria.mediaFilter !== 'all') count += 1;
+  const activeTypes = normalizeMediaTypes(criteria.mediaTypes, criteria.mediaFilter);
+  if (activeTypes.length > 0) count += activeTypes.length;
   if (criteria.minScore > 0) count += 1;
   if (criteria.hasSoundOnly) count += 1;
   if (criteria.durationFilter && criteria.durationFilter !== 'all') count += 1;
   if (criteria.nsfwFilter && criteria.nsfwFilter !== 'all') count += 1;
   if (criteria.flairs && criteria.flairs.length > 0) count += criteria.flairs.length;
+  if (criteria.excludedFlairs && criteria.excludedFlairs.length > 0) count += criteria.excludedFlairs.length;
   return count;
 }
 
@@ -198,13 +349,14 @@ export function hasActivePostFilter(criteria: PostFilterCriteria): boolean {
 export function buildFilterSupplementQuery(criteria: PostFilterCriteria): string | null {
   const parsed = parseKeywordQuery(criteria.includeWords, criteria.excludeWords);
   const parts: string[] = [];
+  const activeTypes = normalizeMediaTypes(criteria.mediaTypes, criteria.mediaFilter);
   if (parsed.includeGroups.length > 0) {
     parts.push(
       parsed.includeGroups
         .map((terms) => terms.map((t) => (t.includes(' ') ? `"${t}"` : t)).join(' '))
         .join(' OR '),
     );
-  } else if (criteria.mediaFilter === 'comics') {
+  } else if (activeTypes.length === 1 && activeTypes[0] === 'comics') {
     parts.push('comic OR comics OR webcomic OR strip');
   }
   if (criteria.flairs && criteria.flairs.length > 0) {
@@ -213,9 +365,17 @@ export function buildFilterSupplementQuery(criteria: PostFilterCriteria): string
   if (criteria.nsfwFilter === 'only') parts.push('nsfw:yes');
   if (criteria.nsfwFilter === 'sfw' && parts.length > 0) parts.push('nsfw:no');
   if (parts.length === 0) return null;
-  return parts.length === 1
-    ? parts[0]
-    : parts.map((p) => (p.includes(' OR ') ? `(${p})` : p)).join(' AND ');
+  let query =
+    parts.length === 1
+      ? parts[0]
+      : parts.map((p) => (p.includes(' OR ') ? `(${p})` : p)).join(' AND ');
+  if (criteria.excludedFlairs && criteria.excludedFlairs.length > 0) {
+    const negs = criteria.excludedFlairs
+      .map((f) => `NOT flair_name:"${f.replace(/"/g, '')}"`)
+      .join(' ');
+    query = `${query} ${negs}`;
+  }
+  return query;
 }
 
 /**

@@ -12,11 +12,44 @@ import {
   type PersistedPrefsPayload,
   type PostsApiResponse,
 } from '../core/apiClient';
-import { depthCutoff, firstPageSize, sourcesToDeepen } from '../core/feedDepth';
+import { depthCutoff, sourcesToDeepen } from '../core/feedDepth';
+import {
+  createFeedSession,
+  extendFeedSession,
+  makeSessionKey,
+  SESSION_BLOCK_SIZE,
+  type FeedSession,
+} from '../core/feedSession';
 import { emptySnapshot, mergeListings, type FeedSnapshot } from '../core/feedSnapshot';
+import {
+  loadDurableLedger,
+  MAX_LOCAL_READ_IDS,
+  MAX_LOCAL_VIEWED_MEDIA,
+  readDurableMirrorSync,
+  saveDurableLedger,
+  type DurableOutboxItem,
+} from '../core/durableLedger';
+import { clearSourceCatalog, readCatalogEntries, writeCatalogEntries } from '../core/sourceCatalog';
+import {
+  backfillHistoryArchive,
+  clearHistoryArchive,
+  emptyHistoryArchive,
+  loadLongHistoryArchive,
+  recordCommentThreadInHistory,
+  recordFeedInHistory,
+  recordPostInHistory,
+  recordSearchInHistory,
+  recordSubredditInHistory,
+  recordUserInHistory,
+  recordWatchedMediaInHistory,
+  removeHistoryEntry as removeEntryFromArchive,
+  saveLongHistoryArchive,
+  type HistoryCategory,
+  type LongHistoryArchive,
+} from '../core/historyStore';
 import { flairKey, type FlairOption } from '../core/flairs';
 import { clearSavedFeeds, loadSavedFeed, saveFeed } from '../core/savedFeeds';
-import { filterCriteriaOf, filterScopeKey, memoOnInputs, rankFeed, rankedFeedPosts } from './rankedFeed';
+import { activeFeedSessionKey, filterCriteriaOf, filterScopeKey, memoOnInputs, rankFeed, rankedFeedPosts } from './rankedFeed';
 import { createTrackedHook } from './trackedStore';
 import { countNews, readNews, type CreatorNews } from '../core/creatorNews';
 import { dropKept, keepPosts, keepSettingsChanged, originalOf, startKeeping } from './kept';
@@ -110,6 +143,11 @@ import {
   hasActivePostFilter,
   mapFeedSortToSearchSort,
   matchesPostFilter,
+  mediaTypesFromLegacy,
+  normalizeMediaTypes,
+  toggleMediaTypeToken,
+  toLegacyMediaFilter,
+  VISUAL_MEDIA_TYPES,
 } from '../core/postFilter';
 import {
   applyHygieneFilters,
@@ -145,6 +183,7 @@ import {
   type FilterPreset,
   type LibraryTab,
   type MediaFilter,
+  type MediaTypeToken,
   type NsfwFilter,
   type OutboxMutation,
   type RandomSubMode,
@@ -270,6 +309,7 @@ function captureCurrentNavEntry(
   }
   const sectionLabels: Record<Exclude<AppSection, 'feed' | 'search' | 'user'>, string> = {
     library: 'Library',
+    history: 'History',
     inbox: 'Inbox',
     creators: 'Creators',
     foryou: 'For You',
@@ -279,6 +319,7 @@ function captureCurrentNavEntry(
   };
   const fallbackSection: Exclude<AppSection, 'feed' | 'search' | 'user'> =
     st.section === 'library' ||
+    st.section === 'history' ||
     st.section === 'inbox' ||
     st.section === 'creators' ||
     st.section === 'foryou' ||
@@ -722,14 +763,26 @@ function mergeRemotePrefsIntoState(
     }
   }
   if (patch.weightsBySub) next.weightsBySub = patch.weightsBySub;
-  if (patch.readPostIds) next.readPostIds = new Set(patch.readPostIds);
+  if (patch.readPostIds) {
+    // Additive union: Firestore's 1,500 cap must NEVER erase older local read history
+    const combined = Array.from(new Set([...state.readPostIds, ...patch.readPostIds]));
+    next.readPostIds = new Set(
+      combined.length > MAX_LOCAL_READ_IDS ? combined.slice(combined.length - MAX_LOCAL_READ_IDS) : combined,
+    );
+  }
   if (patch.searchHistory) next.searchHistory = patch.searchHistory;
   if (patch.followedUsers) next.followedUsers = patch.followedUsers;
   if (patch.mutedUsers) next.mutedUsers = patch.mutedUsers;
   if (patch.userTags) next.userTags = patch.userTags;
   if (patch.filterPresets) next.filterPresets = patch.filterPresets;
   if (patch.sortBySubreddit) next.sortBySubreddit = patch.sortBySubreddit;
-  if (patch.viewedMediaUrls) next.viewedMediaUrls = new Set(patch.viewedMediaUrls);
+  if (patch.viewedMediaUrls) {
+    // Additive union: Firestore's 1,000 cap must NEVER erase older local viewed media history
+    const combined = Array.from(new Set([...state.viewedMediaUrls, ...patch.viewedMediaUrls]));
+    next.viewedMediaUrls = new Set(
+      combined.length > MAX_LOCAL_VIEWED_MEDIA ? combined.slice(combined.length - MAX_LOCAL_VIEWED_MEDIA) : combined,
+    );
+  }
   if (patch.savedAtByPost) next.savedAtByPost = patch.savedAtByPost;
   if (patch.creatorVisits) next.creatorVisits = patch.creatorVisits;
   if (patch.workspaceFeedIds) {
@@ -738,10 +791,62 @@ function mergeRemotePrefsIntoState(
   return next;
 }
 
+let durableSaveTimer: number | null = null;
+
+function buildDurablePayload(st: ViewerStoreState) {
+  const outbox: DurableOutboxItem[] = st.outbox
+    .filter((m) => m.type === 'vote' || m.type === 'save' || m.type === 'hide')
+    .map((m) => ({
+      id: m.id,
+      kind: m.type as 'vote' | 'save' | 'hide',
+      fullName: m.targetFullName,
+      value:
+        m.type === 'vote'
+          ? Number((m.payload as { dir?: number }).dir || 0)
+          : m.type === 'save'
+            ? Boolean((m.payload as { save?: boolean }).save)
+            : Boolean((m.payload as { hide?: boolean }).hide),
+      createdAt: m.createdAt,
+    }));
+  return {
+    readPostIds: Array.from(st.readPostIds),
+    viewedMediaUrls: Array.from(st.viewedMediaUrls),
+    sweptReadIds: Array.from(st.sweptReadIds),
+    algoSeeds: st.algorithmSeeds,
+    feedSessions: st.feedSessions,
+    historicalMediansV2: st.historicalMedians,
+    outbox,
+    updatedAt: Date.now(),
+  };
+}
+
+function flushDurableLedgerNow(): void {
+  if (typeof window === 'undefined') return;
+  if (durableSaveTimer !== null) {
+    window.clearTimeout(durableSaveTimer);
+    durableSaveTimer = null;
+  }
+  const st = useViewerStore.getState();
+  if (st.incognitoMode) return;
+  void saveDurableLedger(buildDurablePayload(st));
+}
+
+function scheduleDurableLedgerSave(): void {
+  if (typeof window === 'undefined' || durableSaveTimer !== null) return;
+  durableSaveTimer = window.setTimeout(() => {
+    durableSaveTimer = null;
+    flushDurableLedgerNow();
+  }, 600);
+}
+
 /** Merges a remote copy into the store. Leaves the state alone when it brings nothing new. */
 function absorbPrefs(remotePrefs: PersistedPrefsPayload): void {
-  const patch = mergeRemotePrefsIntoState(useViewerStore.getState(), remotePrefs);
-  if (Object.keys(patch).length > 0) useViewerStore.setState(patch);
+  const st = useViewerStore.getState();
+  const patch = mergeRemotePrefsIntoState(st, remotePrefs);
+  if (Object.keys(patch).length > 0) {
+    st.runWithoutUndo(() => useViewerStore.setState(patch));
+    scheduleDurableLedgerSave();
+  }
   scheduleLocalPrefsWrite();
 }
 
@@ -941,6 +1046,7 @@ async function pullFromServer(): Promise<void> {
 /** The app is being hidden or closed: save here first, then hand over whatever is still waiting. */
 function flushEverything(): void {
   writeLocalPrefs(useViewerStore.getState());
+  flushDurableLedgerNow();
   if (statsWriteTimer !== null) writeStatsEverywhereLocal(true);
   for (const ch of [serverPrefsChannel, serverStatsChannel, cloudPrefsChannel, cloudStatsChannel]) void ch.flush();
 }
@@ -1026,11 +1132,22 @@ function askOtherTabs(id: string): Promise<RedditPost> {
       reject(new Error('alone'));
       return;
     }
-    tabChannel.addEventListener('message', (e: MessageEvent<{ post?: RedditPost }>) => {
-      if (e.data.post?.id === id) resolve(e.data.post);
-    });
+    const onMessage = (e: MessageEvent<{ post?: RedditPost }>) => {
+      if (e.data.post?.id === id) {
+        cleanup();
+        resolve(e.data.post);
+      }
+    };
+    const cleanup = () => {
+      tabChannel.removeEventListener('message', onMessage);
+      window.clearTimeout(timer);
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
+      reject(new Error('nobody has it'));
+    }, 10_000);
+    tabChannel.addEventListener('message', onMessage);
     tabChannel.postMessage({ want: id });
-    window.setTimeout(() => reject(new Error('nobody has it')), 10_000);
   });
 }
 
@@ -1060,6 +1177,7 @@ async function openAppPlace(place: AppPlace): Promise<void> {
     } else if (
       st.section === 'foryou' ||
       st.section === 'library' ||
+      st.section === 'history' ||
       st.section === 'inbox' ||
       st.section === 'creators' ||
       st.section === 'stats' ||
@@ -1070,6 +1188,7 @@ async function openAppPlace(place: AppPlace): Promise<void> {
       const titles: Record<string, string> = {
         foryou: 'For You',
         library: 'Library',
+        history: 'History',
         inbox: 'Inbox',
         creators: 'Creators',
         stats: 'Stats & Wrapped',
@@ -1174,6 +1293,7 @@ export function applyThemeToDocument(settings: ViewerSettings): void {
 }
 
 const initialLocal = loadLocalPrefs();
+const initialDurable = readDurableMirrorSync();
 const initialAccountSnapshot = loadLocalAccountSnapshot();
 const initialActiveFeedId = initialLocal.activeFeedId || STARTER_FEEDS[0].id;
 const initialSettings: ViewerSettings = {
@@ -1223,6 +1343,8 @@ export interface SearchViewState {
   sort: SearchSortOption;
   timeWindow: TimeWindow;
   mediaFilter: MediaFilter;
+  /** Combinable multi-media filter tokens (empty = all media types). */
+  mediaTypes: MediaTypeToken[];
   activeTab: SearchResultTab;
   posts: RedditPost[];
   subreddits: SubredditAbout[];
@@ -1263,6 +1385,9 @@ export interface ViewerStoreState {
   syncingAccount: boolean;
   dataSource: 'reddit-oauth' | 'reddit-app' | 'seed' | null;
   rateLimitRemaining: number | null;
+  rateLimitResetAt: number | null;
+  backgroundSamplingPausedUntil: number | null;
+  pendingNewCommunitiesCount: number;
   outbox: OutboxMutation[];
 
   // Feeds & browsing context
@@ -1271,6 +1396,8 @@ export interface ViewerStoreState {
   activeSubreddit: string | null; // When browsing a single r/subreddit directly
   activeSubredditAbout: SubredditAbout | null;
   activeFlairFilters: string[];
+  excludedFlairFilters: string[];
+  groupByFlair: boolean;
   /** Every flair of the subs whose list has been loaded. */
   subFlairs: Record<string, FlairOption[]>;
   /** The list on screen, before and after filtering, for the filter panel. */
@@ -1282,6 +1409,8 @@ export interface ViewerStoreState {
   timeWindow: TimeWindow;
   algorithm: RankingAlgorithm;
   mediaFilter: MediaFilter;
+  /** Combinable multi-media filter tokens (empty = All). */
+  mediaTypes: MediaTypeToken[];
   hasSoundOnly: boolean;
   durationFilter: VideoDurationFilter;
   inlineQuery: string;
@@ -1328,7 +1457,13 @@ export interface ViewerStoreState {
   loadedFeedKey: string;
   /** Fresh posts are on the way for a feed that is already showing. */
   feedRefreshing: boolean;
+  /** True while background/full-community sampling is actively draining pendingSubs. */
+  samplingAll: boolean;
+  /** True if the user explicitly paused/stopped full-community sampling for the current feed. */
+  samplingAllStopped: boolean;
   algorithmSeeds: Record<string, number>;
+  /** Append-only committed sessions keyed by scope|sort|t|algorithm|seed. */
+  feedSessions: Record<string, FeedSession>;
   loadingFeed: boolean;
   loadingMore: boolean;
   visibleCount: number;
@@ -1360,6 +1495,7 @@ export interface ViewerStoreState {
   /** Lowercase username -> when their profile or feed was last opened (ms). */
   creatorVisits: Record<string, number>;
   activityStats: ActivityStatsLedger;
+  historyArchive: LongHistoryArchive;
 
   // Lightweight persisted prefs
   weightsBySub: Record<string, number>;
@@ -1421,6 +1557,8 @@ export interface ViewerStoreState {
   loadMoreSearchUsers: () => Promise<void>;
   setSearchTab: (tab: SearchResultTab) => void;
   setSearchMediaFilter: (filter: MediaFilter) => void;
+  setSearchMediaTypes: (types: MediaTypeToken[]) => void;
+  toggleSearchMediaType: (token: MediaTypeToken) => void;
   closeSearchView: () => void;
 
   // Cross-device Firebase Cloud Sync (Laptop <-> Android)
@@ -1445,15 +1583,27 @@ export interface ViewerStoreState {
   openRandomSubreddit: (mode?: RandomSubMode) => Promise<void>;
   setFlairFilters: (flairs: string[]) => void;
   toggleFlairFilter: (flair: string) => void;
+  setExcludedFlairFilters: (flairs: string[]) => void;
+  toggleExcludeFlairFilter: (flair: string) => void;
+  setGroupByFlair: (on: boolean) => void;
   loadSubFlairs: (sub: string) => Promise<void>;
+  loadMultiSubFlairs: (subs: string[]) => Promise<void>;
   setNsfwFilter: (filter: NsfwFilter) => void;
 
   setSortMode: (sort: SortMode) => Promise<void>;
   setTimeWindow: (t: TimeWindow) => Promise<void>;
   setAlgorithm: (algo: RankingAlgorithm) => void;
   resetAlgorithmOrder: () => Promise<void>;
+  sampleMoreCommunities: () => Promise<void>;
+  sampleAllCommunities: () => Promise<void>;
+  stopSamplingAll: () => void;
+  retryFailedCommunities: () => Promise<void>;
+  applyPendingNewCommunities: () => void;
   applyTopAllTimeStandard: () => Promise<void>;
   setMediaFilter: (filter: MediaFilter) => void;
+  setMediaTypes: (types: MediaTypeToken[]) => void;
+  toggleMediaType: (token: MediaTypeToken) => void;
+  setMediaPreset: (preset: 'all' | 'media') => void;
   setHasSoundOnly: (on: boolean) => void;
   setDurationFilter: (dur: VideoDurationFilter) => void;
   setInlineQuery: (q: string) => void;
@@ -1466,6 +1616,7 @@ export interface ViewerStoreState {
 
   // Global Reverse Scroll & Window Anchor
   toggleReverseOrder: () => void;
+  exitReverseScroll: () => void;
   activateWindowAnchorClimb: () => void;
   sweepReadPostsInPlace: () => number;
   dismissWindowAnchor: () => void;
@@ -1473,6 +1624,7 @@ export interface ViewerStoreState {
   // Hide-All-Read In-Place Sweep
   sweepReadPosts: (anchorPostId?: string | null, anchorTopOffset?: number) => number;
   undoReadSweep: (currentAnchorPostId?: string | null, currentAnchorTopOffset?: number) => void;
+  restoreSweptReadPosts: () => void;
   clearPendingScrollAnchor: () => void;
 
   // Privacy, PIN, Audio & Workspaces
@@ -1588,6 +1740,8 @@ export interface ViewerStoreState {
   markCreatorVisited: (username: string) => void;
   syncStatsWithServer: (force?: boolean) => Promise<void>;
   resetActivityStats: () => Promise<void>;
+  removeHistoryItem: (category: Exclude<HistoryCategory, 'all'>, key: string) => void;
+  clearHistory: (category: HistoryCategory, sinceMs?: number) => void;
 
   // Feeds & Weights management
   setSubWeight: (sub: string, weight: number) => void;
@@ -1693,15 +1847,19 @@ export interface FeedTarget {
 
 /** Posts beyond the visible ones that are kept ready and in final order. */
 const DEPTH_MARGIN = 60;
-const FIRST_WAVE_LARGE = 30;
-const SOFT_DEADLINE_MS = 1800;
-/** Background loading stops here so votes, comments and other feeds never run out of requests. */
-const MIN_BACKGROUND_BUDGET = 60;
+/** Cold-start solo wave: fetch 20 sources in parallel, render at 10 arrivals or 1.2s. */
+const FIRST_WAVE_SOLO = 20;
+const FIRST_WAVE_MIN_ARRIVALS = 10;
+const SOFT_DEADLINE_MS = 1200;
+/** Background loading pauses until rate-limit reset once remaining drops to this floor. */
+const RATE_BUDGET_FLOOR = 35;
+const MAX_STORED_SESSIONS = 80;
 const prefetching = new Set<string>();
 
-function feedMaxAgeMs(sort: SortMode): number {
-  if (sort === 'new' || sort === 'rising') return 2 * 60_000;
-  return sort === 'top' ? 15 * 60_000 : 6 * 60_000;
+function feedMaxAgeMs(sort: SortMode, t: TimeWindow = 'all'): number {
+  if (sort === 'new' || sort === 'rising') return 10 * 60_000;
+  if (sort === 'top' && (t === 'all' || t === 'year')) return 48 * 60 * 60_000;
+  return sort === 'top' ? 60 * 60_000 : 25 * 60_000;
 }
 
 function feedDisplayName(st: ViewerStoreState, feedId: string): string {
@@ -1744,14 +1902,16 @@ function planFeed(st: ViewerStoreState, target: FeedTarget = {}): FeedPlan | nul
         ? 'combined'
         : 'subs';
   if (mode !== 'home' && subs.length === 0) return null;
-  const seed = st.algorithmSeeds[makeSeedKey(feedId, subreddit, st.algorithm)] || 1;
-  const ordered = mode === 'subs' && subs.length > 1 ? buildSeededSubOrder(subs, seed) : subs;
+  // Data cache key is strictly source-scope + sort + timeWindow + mode (NEVER algorithm or seed)
+  const deckSeed = st.algorithmSeeds[makeSeedKey(feedId, subreddit, 'median')] || st.algorithmSeeds[makeSeedKey(feedId, subreddit, st.algorithm)] || 1;
+  const ordered = mode === 'subs' && subs.length > 1 ? buildSeededSubOrder(subs, deckSeed) : subs;
   return {
     key: `${subreddit ? `r/${subreddit}` : feedId}|${sort}|${sort === 'top' || sort === 'controversial' ? t : ''}|${mode}`,
     mode,
     subs: ordered,
-    firstWave: mode === 'subs' ? ordered.slice(0, FIRST_WAVE_LARGE) : ordered,
-    limit: firstPageSize(ordered.length),
+    firstWave: mode === 'subs' ? ordered.slice(0, FIRST_WAVE_SOLO) : ordered,
+    // Rate limit counts requests, not posts: always request limit=100 per solo source fetch
+    limit: 100,
     sort,
     t,
   };
@@ -1760,7 +1920,14 @@ function planFeed(st: ViewerStoreState, target: FeedTarget = {}): FeedPlan | nul
 function requestFeed(
   plan: FeedPlan,
   subs: string[],
-  opts: { refresh?: boolean; cursors?: Record<string, string | null>; after?: string | null; limit?: number },
+  opts: {
+    refresh?: boolean;
+    cursors?: Record<string, string | null>;
+    after?: string | null;
+    limit?: number;
+    minArrivals?: number;
+    softDeadlineMs?: number;
+  },
 ): Promise<PostsApiResponse | HomeApiResponse> {
   if (plan.mode === 'home') {
     return apiClient.fetchHomeFeed({
@@ -1771,18 +1938,21 @@ function requestFeed(
       after: opts.after,
     });
   }
-  const isLargeRest = plan.subs.length > 60 && !opts.cursors && subs !== plan.firstWave;
+  // Always solo fetches (groupSize = 1) so small subs are never starved by mega-subs
+  // and true per-source medians are computed cleanly without 1.45x-4x inflation.
   return apiClient.fetchPosts({
     subs,
     sort: plan.sort,
     t: plan.t,
-    limit: opts.limit ?? plan.limit,
+    limit: opts.limit ?? 100,
     refresh: opts.refresh,
     cursors: opts.cursors,
     combined: plan.mode === 'combined',
-    ...(plan.mode === 'subs' ? { softDeadlineMs: SOFT_DEADLINE_MS } : {}),
-    ...(isLargeRest
-      ? { groupSize: 4, medians: pickKeys(useViewerStore.getState().historicalMedians, subs) }
+    ...(plan.mode === 'subs' && typeof opts.softDeadlineMs === 'number'
+      ? { softDeadlineMs: opts.softDeadlineMs }
+      : {}),
+    ...(plan.mode === 'subs' && typeof opts.minArrivals === 'number'
+      ? { minArrivals: opts.minArrivals }
       : {}),
   });
 }
@@ -1791,6 +1961,48 @@ function pickKeys<T>(record: Record<string, T>, keys: string[]): Record<string, 
   const out: Record<string, T> = {};
   for (const k of keys) if (k in record) out[k] = record[k];
   return out;
+}
+
+function pruneSessionsMap(sessions: Record<string, FeedSession>): Record<string, FeedSession> {
+  const entries = Object.entries(sessions);
+  if (entries.length <= MAX_STORED_SESSIONS) return sessions;
+  entries.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  return Object.fromEntries(entries.slice(0, MAX_STORED_SESSIONS));
+}
+
+/**
+ * Ensures the active append-only FeedSession exists and has committed at least `targetTotal` posts
+ * (or the initial block). Never modifies or reorders already-committed post IDs unless `reset: true`.
+ */
+function ensureCommittedSession(
+  st: ViewerStoreState,
+  opts: { reset?: boolean; targetTotal?: number } = {},
+): Record<string, FeedSession> {
+  const key = activeFeedSessionKey(st);
+  const { ranked } = rankFeed(st);
+  const existing = opts.reset ? undefined : st.feedSessions[key];
+  const base = existing || createFeedSession(key);
+
+  if (ranked.length === 0) {
+    if (opts.reset) {
+      return pruneSessionsMap({ ...st.feedSessions, [key]: base });
+    }
+    return st.feedSessions;
+  }
+
+  const desiredTotal = opts.targetTotal ?? Math.max(st.visibleCount + SESSION_BLOCK_SIZE, SESSION_BLOCK_SIZE * 2);
+  if (base.committed.length >= desiredTotal) {
+    return existing ? st.feedSessions : pruneSessionsMap({ ...st.feedSessions, [key]: base });
+  }
+
+  const { session: extended } = extendFeedSession(base, ranked, {
+    algorithm: st.algorithm,
+    sortMode: st.sortMode,
+    targetTotal: desiredTotal,
+  });
+
+  if (extended === existing) return st.feedSessions;
+  return pruneSessionsMap({ ...st.feedSessions, [key]: extended });
 }
 
 function currentSnapshot(st: ViewerStoreState): FeedSnapshot {
@@ -1863,6 +2075,23 @@ function scheduleFeedSave(key: string) {
   }, 1500);
 }
 
+let saveHistoryTimer: number | null = null;
+function scheduleLongHistorySave(immediate = false) {
+  if (typeof window === 'undefined') return;
+  if (saveHistoryTimer !== null) {
+    window.clearTimeout(saveHistoryTimer);
+    saveHistoryTimer = null;
+  }
+  if (immediate) {
+    void saveLongHistoryArchive(useViewerStore.getState().historyArchive);
+    return;
+  }
+  saveHistoryTimer = window.setTimeout(() => {
+    saveHistoryTimer = null;
+    void saveLongHistoryArchive(useViewerStore.getState().historyArchive);
+  }, 850);
+}
+
 function rememberFeed(key: string, snapshot: FeedSnapshot) {
   feedMemoryCache.delete(key);
   feedMemoryCache.set(key, snapshot);
@@ -1884,6 +2113,7 @@ function applyListing(
     fresh?: boolean;
     pendingSubs?: string[];
     resetView?: boolean;
+    isBackgroundWave?: boolean;
   },
 ) {
   const { getState, setState } = useViewerStore;
@@ -1891,6 +2121,7 @@ function applyListing(
   const locked = opts.resetView ? [] : seenPostIds(st);
   const anchor = st.reverseOrder && !opts.resetView ? captureVisiblePostAnchor() : null;
   const prev = currentSnapshot(st);
+  const prevLoadedSubs = new Set(Object.keys(prev.postsBySub).filter((k) => (prev.postsBySub[k] || []).length > 0));
 
   if (opts.fresh) {
     prev.loadedAt = Date.now();
@@ -1937,53 +2168,248 @@ function applyListing(
       const missing = ids.filter((id) => !have.has(id));
       if (missing.length > 0) merged.snapshot.postsBySub[key] = [...list, ...missing];
     }
+
+    // Persist solo-fetched source listings into the 48h/25m source catalog (`source|sort|t`)
+    if (plan.mode === 'subs' && resp.source !== 'seed') {
+      const soloList = Array.isArray((resp as PostsApiResponse).soloSubs)
+        ? (resp as PostsApiResponse).soloSubs!
+        : opts.asked.map(normalizeSubKey);
+      const catalogBatch: Array<{
+        source: string;
+        sort: SortMode;
+        t: TimeWindow;
+        posts: RedditPost[];
+        after: string | null;
+        median?: number;
+        replace?: boolean;
+      }> = [];
+      for (const rawKey of soloList) {
+        const subKey = normalizeSubKey(rawKey);
+        const posts = resp.postsBySub[subKey] || resp.postsBySub[rawKey];
+        if (!posts) continue;
+        catalogBatch.push({
+          source: subKey,
+          sort: plan.sort,
+          t: plan.t,
+          posts,
+          after:
+            'cursorsBySub' in resp
+              ? resp.cursorsBySub?.[subKey] ?? resp.cursorsBySub?.[rawKey] ?? null
+              : null,
+          median: merged.medians[subKey],
+          replace: Boolean(opts.fresh && opts.resetView),
+        });
+      }
+      if (catalogBatch.length > 0) {
+        void writeCatalogEntries(catalogBatch);
+      }
+    }
+
+    let newlyArrivedCommunities = 0;
+    for (const [subKey, ids] of Object.entries(merged.snapshot.postsBySub)) {
+      if (ids.length > 0 && !prevLoadedSubs.has(subKey)) newlyArrivedCommunities += 1;
+    }
+
+    const respResetAt = (resp as PostsApiResponse).rateLimitResetAt;
     rememberFeed(plan.key, merged.snapshot);
-    setState((cur) => ({
-      ...snapshotState(merged.snapshot),
-      entities: merged.entities,
-      historicalMedians: { ...cur.historicalMedians, ...merged.medians },
-      rateLimitRemaining:
-        typeof resp.rateLimitRemaining === 'number' ? resp.rateLimitRemaining : cur.rateLimitRemaining,
-      loadedFeedKey: plan.key,
-      loadingFeed: false,
-      lockedOrderIds: locked,
-      ...(opts.resetView ? { visibleCount: INITIAL_VISIBLE_COUNT } : {}),
-      ...(anchor?.postId ? { pendingScrollAnchor: scrollAnchorOf(anchor) } : {}),
-    }));
+
+    setState((cur) => {
+      const nextHistoricalMedians =
+        Object.keys(merged.medians).length > 0
+          ? { ...cur.historicalMedians, ...merged.medians }
+          : cur.historicalMedians;
+      const draftState: ViewerStoreState = {
+        ...cur,
+        ...snapshotState(merged.snapshot),
+        entities: merged.entities,
+        historicalMedians: nextHistoricalMedians,
+        loadedFeedKey: plan.key,
+        ...(opts.resetView ? { visibleCount: INITIAL_VISIBLE_COUNT } : {}),
+      };
+      const existingSession = cur.feedSessions[activeFeedSessionKey(draftState)];
+      const hasCommittedAlready = Boolean(existingSession && existingSession.committed.length > 0);
+      // Only commit a fresh initial block if explicit resetView OR session has nothing committed yet.
+      // Late-arriving background waves NEVER reorder or rewrite committed IDs!
+      const nextSessions =
+        opts.resetView || !hasCommittedAlready
+          ? ensureCommittedSession(draftState, { reset: Boolean(opts.resetView) })
+          : cur.feedSessions;
+      const shouldIncrementPending =
+        Boolean(opts.isBackgroundWave && hasCommittedAlready && newlyArrivedCommunities > 0);
+
+      return {
+        ...snapshotState(merged.snapshot),
+        entities: merged.entities,
+        historicalMedians: nextHistoricalMedians,
+        feedSessions: nextSessions,
+        pendingNewCommunitiesCount: opts.resetView
+          ? 0
+          : shouldIncrementPending
+            ? cur.pendingNewCommunitiesCount + newlyArrivedCommunities
+            : cur.pendingNewCommunitiesCount,
+        rateLimitRemaining:
+          typeof resp.rateLimitRemaining === 'number' ? resp.rateLimitRemaining : cur.rateLimitRemaining,
+        rateLimitResetAt: typeof respResetAt === 'number' ? respResetAt : cur.rateLimitResetAt,
+        loadedFeedKey: plan.key,
+        loadingFeed: false,
+        lockedOrderIds: locked,
+        ...(opts.resetView ? { visibleCount: INITIAL_VISIBLE_COUNT } : {}),
+        ...(anchor?.postId ? { pendingScrollAnchor: scrollAnchorOf(anchor) } : {}),
+      };
+    });
+
+    if (Object.keys(merged.medians).length > 0 || opts.resetView) {
+      scheduleDurableLedgerSave();
+    }
   }
+}
+
+async function sleepAbortable(ms: number, isCurrent: () => boolean): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (!isCurrent()) return false;
+    await new Promise((r) => window.setTimeout(r, Math.min(500, end - Date.now())));
+  }
+  return isCurrent();
 }
 
 function hasBackgroundBudget(): boolean {
   const left = useViewerStore.getState().rateLimitRemaining;
-  return left === null || left >= MIN_BACKGROUND_BUDGET;
+  return left === null || left > RATE_BUDGET_FLOOR;
 }
 
-/** Loads the subs that were not in the first answer, then makes sure the order is final. */
-async function continueFeed(plan: FeedPlan, isCurrent: () => boolean, stale?: Set<string>) {
+/**
+ * Loads ALL remaining pending sources solo (`limit=100`) into the persistent catalog by default
+ * across every sort mode so users never have to manually click "Sample more" repeatedly.
+ * - Uses 3 concurrent waves of 20 solo sources each for maximum safe throughput.
+ * - Soft-paces only when remaining budget dips under 100, and pauses cleanly at <= 35 until reset.
+ * - Never aborts the full sweep on a single failing/empty batch — records failed subs and continues.
+ */
+async function continueFeed(
+  plan: FeedPlan,
+  isCurrent: () => boolean,
+  stale?: Set<string>,
+  opts: { ignoreStopFlag?: boolean } = {},
+) {
   if (plan.mode === 'subs') {
     const claimed = new Set<string>();
-    const batchSize = plan.subs.length > 60 ? 40 : 15;
+    const batchSize = 20;
+    let consecutiveFailures = 0;
+
+    if (useViewerStore.getState().pendingSubs.length > 0 && isCurrent()) {
+      useViewerStore.setState({ samplingAll: true });
+    }
+
     const work = async () => {
-      while (isCurrent() && hasBackgroundBudget()) {
-        const batch = useViewerStore
+      while (isCurrent()) {
+        const st = useViewerStore.getState();
+        if (!opts.ignoreStopFlag && st.samplingAllStopped) return;
+
+        const batch = st.pendingSubs
+          .filter((s) => !claimed.has(s))
+          .slice(0, batchSize);
+        if (batch.length === 0) return;
+
+        // Budget pacing: pause until rate-limit reset rather than giving up permanently
+        if (st.rateLimitRemaining !== null && st.rateLimitRemaining <= RATE_BUDGET_FLOOR) {
+          const resetAt = st.rateLimitResetAt;
+          const waitMs =
+            resetAt && resetAt > Date.now()
+              ? Math.min(90_000, Math.max(4_000, resetAt - Date.now() + 1500))
+              : 25_000;
+          useViewerStore.setState({ backgroundSamplingPausedUntil: Date.now() + waitMs });
+          const stillCurrent = await sleepAbortable(
+            waitMs,
+            () => isCurrent() && (opts.ignoreStopFlag || !useViewerStore.getState().samplingAllStopped),
+          );
+          if (!stillCurrent) {
+            useViewerStore.setState({ backgroundSamplingPausedUntil: null });
+            return;
+          }
+          useViewerStore.setState({
+            backgroundSamplingPausedUntil: null,
+            rateLimitRemaining: null,
+            rateLimitResetAt: null,
+          });
+          continue;
+        }
+
+        // Gentle pacing only when approaching the floor (< 100 remaining)
+        if (st.rateLimitRemaining !== null && st.rateLimitRemaining < 100) {
+          const secToReset = st.rateLimitResetAt
+            ? Math.max(1, (st.rateLimitResetAt - Date.now()) / 1000)
+            : 60;
+          const allowedReqPerSec = Math.max(0.5, (st.rateLimitRemaining - RATE_BUDGET_FLOOR) / secToReset);
+          const pacingDelayMs = Math.min(1500, Math.max(150, Math.round((batch.length / allowedReqPerSec) * 120)));
+          const ok = await sleepAbortable(
+            pacingDelayMs,
+            () => isCurrent() && (opts.ignoreStopFlag || !useViewerStore.getState().samplingAllStopped),
+          );
+          if (!ok) return;
+        }
+
+        // Re-check pendingSubs after any pacing sleep
+        const freshBatch = useViewerStore
           .getState()
           .pendingSubs.filter((s) => !claimed.has(s))
           .slice(0, batchSize);
-        if (batch.length === 0) return;
-        batch.forEach((s) => claimed.add(s));
+        if (freshBatch.length === 0) return;
+
+        freshBatch.forEach((s) => claimed.add(s));
         try {
-          const resp = await requestFeed(plan, batch, {});
+          const resp = await requestFeed(plan, freshBatch, { limit: 100 });
           if (!isCurrent()) return;
-          if (resp.source !== 'seed') applyListing(plan, resp, { asked: batch, stale });
-          else return;
-        } catch {
-          return;
+          if (resp.source !== 'seed') {
+            consecutiveFailures = 0;
+            applyListing(plan, resp, { asked: freshBatch, stale, isBackgroundWave: true });
+          } else {
+            // Do not abandon the remaining subs when one small batch fails upstream;
+            // mark this batch as errored & settled so Retry Failed can re-attempt them later.
+            consecutiveFailures += 1;
+            const errMap = 'errorsBySub' in resp ? resp.errorsBySub : {};
+            useViewerStore.setState((cur) => {
+              const settled = new Set(freshBatch.map(normalizeSubKey));
+              const nextErrors = { ...cur.errorsBySub };
+              for (const s of settled) {
+                nextErrors[s] = errMap[s] || 'Temporary fetch error';
+              }
+              return {
+                errorsBySub: nextErrors,
+                pendingSubs: cur.pendingSubs.filter((s) => !settled.has(s)),
+              };
+            });
+            if (consecutiveFailures >= 3) return;
+          }
+        } catch (err) {
+          if (!isCurrent()) return;
+          consecutiveFailures += 1;
+          const msg = err instanceof Error ? err.message : 'Network error';
+          useViewerStore.setState((cur) => {
+            const settled = new Set(freshBatch.map(normalizeSubKey));
+            const nextErrors = { ...cur.errorsBySub };
+            for (const s of settled) nextErrors[s] = msg;
+            return {
+              errorsBySub: nextErrors,
+              pendingSubs: cur.pendingSubs.filter((s) => !settled.has(s)),
+            };
+          });
+          if (consecutiveFailures >= 3) return;
         } finally {
-          batch.forEach((s) => claimed.delete(s));
+          freshBatch.forEach((s) => claimed.delete(s));
         }
       }
     };
-    await Promise.all([work(), work(), work()]);
+
+    try {
+      await Promise.all([work(), work(), work()]);
+    } finally {
+      if (isCurrent()) {
+        useViewerStore.setState({
+          samplingAll: false,
+          backgroundSamplingPausedUntil: null,
+        });
+      }
+    }
   }
   if (isCurrent()) {
     await deepenFeed(plan, isCurrent, useViewerStore.getState().visibleCount + DEPTH_MARGIN);
@@ -1995,8 +2421,6 @@ function subsBelowDepth(st: ViewerStoreState, want: number): string[] {
   const { ranked, order } = rankFeed(st);
   const filtered = st.getRankedFeedPosts();
   if (st.homeAfterCursor || Object.keys(st.cursorsBySub).some((k) => k.startsWith('__chunk:'))) {
-    // One mixed listing: everything loaded comes before everything that is not, except that each
-    // group of a very large feed has its own
     const enough = filtered.length >= want;
     if (st.homeAfterCursor) return enough ? [] : ['__home'];
     const open = Object.entries(st.cursorsBySub).filter(([k, v]) => k.startsWith('__chunk:') && v);
@@ -2035,7 +2459,7 @@ function deepenFeed(
   const promise = previous.then(async () => {
     for (let round = 0; round < 4 && isCurrent() && hasBackgroundBudget(); round += 1) {
       const st = useViewerStore.getState();
-      const keys = subsBelowDepth(st, want).slice(0, 24);
+      const keys = subsBelowDepth(st, want).slice(0, 16);
       if (keys.length === 0) return;
       try {
         const cursors = pickKeys(st.cursorsBySub, keys);
@@ -2044,7 +2468,7 @@ function deepenFeed(
             ? await requestFeed(plan, [], { after: st.homeAfterCursor })
             : await requestFeed(plan, plan.mode === 'combined' ? plan.subs : keys, { cursors, limit: 100 });
         if (!isCurrent() || resp.source === 'seed') return;
-        applyListing(plan, resp, { asked: keys });
+        applyListing(plan, resp, { asked: keys, isBackgroundWave: true });
       } catch {
         return;
       }
@@ -2078,6 +2502,7 @@ const store = create<ViewerStoreState>((set, get) => ({
     sort: 'relevance',
     timeWindow: 'all',
     mediaFilter: 'all',
+    mediaTypes: [],
     activeTab: 'posts',
     posts: [],
     subreddits: [],
@@ -2109,6 +2534,9 @@ const store = create<ViewerStoreState>((set, get) => ({
   syncingAccount: false,
   dataSource: null,
   rateLimitRemaining: null,
+  rateLimitResetAt: null,
+  backgroundSamplingPausedUntil: null,
+  pendingNewCommunitiesCount: 0,
   outbox: [],
 
   feeds: initialFeeds,
@@ -2116,6 +2544,8 @@ const store = create<ViewerStoreState>((set, get) => ({
   activeSubreddit: null,
   activeSubredditAbout: null,
   activeFlairFilters: [],
+  excludedFlairFilters: [],
+  groupByFlair: false,
   subFlairs: {},
   filterSource: null,
   nsfwFilter: 'all',
@@ -2124,6 +2554,7 @@ const store = create<ViewerStoreState>((set, get) => ({
   timeWindow: initialResolvedSort.timeWindow,
   algorithm: initialSettings.defaultAlgorithm,
   mediaFilter: 'all',
+  mediaTypes: [],
   hasSoundOnly: false,
   durationFilter: 'all',
   inlineQuery: '',
@@ -2140,7 +2571,7 @@ const store = create<ViewerStoreState>((set, get) => ({
   windowAnchor: null,
   anchorClimbActive: false,
 
-  sweptReadIds: new Set<string>(),
+  sweptReadIds: new Set<string>(initialDurable.sweptReadIds || []),
   readSweepSnapshot: null,
   pendingScrollAnchor: null,
 
@@ -2166,7 +2597,10 @@ const store = create<ViewerStoreState>((set, get) => ({
   feedLoadedAt: 0,
   loadedFeedKey: '',
   feedRefreshing: false,
-  algorithmSeeds: loadAlgoSeeds(),
+  samplingAll: false,
+  samplingAllStopped: false,
+  algorithmSeeds: { ...loadAlgoSeeds(), ...(initialDurable.algoSeeds || {}) },
+  feedSessions: initialDurable.feedSessions || {},
   loadingFeed: false,
   loadingMore: false,
   visibleCount: INITIAL_VISIBLE_COUNT,
@@ -2191,14 +2625,22 @@ const store = create<ViewerStoreState>((set, get) => ({
   userTags: initialLocal.userTags || {},
   filterPresets: initialLocal.filterPresets || [],
   sortBySubreddit: initialLocal.sortBySubreddit || {},
-  viewedMediaUrls: new Set<string>(initialLocal.viewedMediaUrls || []),
+  viewedMediaUrls: new Set<string>([
+    ...(initialLocal.viewedMediaUrls || []),
+    ...(initialDurable.viewedMediaUrls || []),
+  ]),
   savedAtByPost: initialLocal.savedAtByPost || {},
   creatorVisits: initialLocal.creatorVisits || {},
   activityStats: liveLedger,
+  historyArchive: emptyHistoryArchive(),
 
   weightsBySub: initialLocal.weightsBySub || {},
-  historicalMedians: initialLocal.historicalMedians || {},
-  readPostIds: new Set<string>(initialLocal.readPostIds || []),
+  // Clean V2 solo-only medians (drops legacy grouped-fetch medians that were inflated 1.45x-4x)
+  historicalMedians: initialDurable.historicalMediansV2 || {},
+  readPostIds: new Set<string>([
+    ...(initialLocal.readPostIds || []),
+    ...(initialDurable.readPostIds || []),
+  ]),
   searchHistory: initialSearchHistory,
   settings: initialSettings,
 
@@ -2331,6 +2773,56 @@ const store = create<ViewerStoreState>((set, get) => ({
       set({ section: 'account' });
     }
 
+    // Hydrate full durable IndexedDB ledger (25k read IDs, viewed media, swept read IDs, sessions, solo medians, outbox)
+    const durablePromise = loadDurableLedger()
+      .then(async (ledger) => {
+        get().runWithoutUndo(() => {
+          set((cur) => {
+            const readUnion = Array.from(new Set([...cur.readPostIds, ...ledger.readPostIds]));
+            const viewedUnion = Array.from(new Set([...cur.viewedMediaUrls, ...ledger.viewedMediaUrls]));
+            const sweptUnion = Array.from(new Set([...cur.sweptReadIds, ...ledger.sweptReadIds]));
+            const mergedSeeds = { ...ledger.algoSeeds, ...cur.algorithmSeeds };
+            const mergedSessions = pruneSessionsMap({ ...ledger.feedSessions, ...cur.feedSessions });
+            const mergedMedians = { ...ledger.historicalMediansV2, ...cur.historicalMedians };
+            return {
+              readPostIds: new Set(
+                readUnion.length > MAX_LOCAL_READ_IDS
+                  ? readUnion.slice(readUnion.length - MAX_LOCAL_READ_IDS)
+                  : readUnion,
+              ),
+              viewedMediaUrls: new Set(
+                viewedUnion.length > MAX_LOCAL_VIEWED_MEDIA
+                  ? viewedUnion.slice(viewedUnion.length - MAX_LOCAL_VIEWED_MEDIA)
+                  : viewedUnion,
+              ),
+              sweptReadIds: new Set(sweptUnion),
+              algorithmSeeds: mergedSeeds,
+              feedSessions: mergedSessions,
+              historicalMedians: mergedMedians,
+            };
+          });
+        });
+
+        // Replay any unconfirmed offline mutations saved in durable outbox
+        if (ledger.outbox.length > 0 && typeof navigator !== 'undefined' && navigator.onLine) {
+          for (const item of ledger.outbox) {
+            try {
+              if (item.kind === 'vote' && typeof item.value === 'number') {
+                await apiClient.vote(item.fullName, item.value as 1 | 0 | -1);
+              } else if (item.kind === 'save' && typeof item.value === 'boolean') {
+                await apiClient.save(item.fullName, item.value);
+              } else if (item.kind === 'hide' && typeof item.value === 'boolean') {
+                await apiClient.hide(item.fullName, item.value);
+              }
+            } catch {
+              // Non-fatal: item stays in ledger or user can retry
+            }
+          }
+          scheduleDurableLedgerSave();
+        }
+      })
+      .catch(() => {});
+
     // Parallelize preference + stats sync with the Reddit account sync. The IndexedDB mirror goes first,
     // in case localStorage was cleared.
     lastPullAt = Date.now();
@@ -2360,14 +2852,44 @@ const store = create<ViewerStoreState>((set, get) => ({
           st.activeFeedId === STARTER_FEEDS[0].id &&
           !place
         ) {
-          set({ activeFeedId: 'reddit-home' });
+          get().runWithoutUndo(() => set({ activeFeedId: 'reddit-home' }));
           void get().loadActiveFeed(false);
         }
       });
 
     const copies = startKeeping(() => get().settings);
 
-    await Promise.allSettled([feedPromise, syncPromise, accountPromise, copies]);
+    // Hydrate long-retention IndexedDB history archive and backfill from existing records
+    const historyPromise = loadLongHistoryArchive()
+      .then((loaded) => {
+        const st = get();
+        const merged = backfillHistoryArchive(loaded, {
+          entities: st.entities,
+          readPostIds: st.readPostIds,
+          searchHistory: st.searchHistory,
+          activityStats: currentLedger(),
+        });
+        get().runWithoutUndo(() => set({ historyArchive: merged }));
+        if (merged !== loaded) {
+          void saveLongHistoryArchive(merged);
+        }
+      })
+      .catch(() => {});
+
+    await Promise.allSettled([durablePromise, historyPromise, feedPromise, syncPromise, accountPromise, copies]);
+
+    // Backfill once more after stats/account/feed hydrate so early read posts and stats appear right away
+    const postBootSt = get();
+    const backfilled = backfillHistoryArchive(postBootSt.historyArchive, {
+      entities: postBootSt.entities,
+      readPostIds: postBootSt.readPostIds,
+      searchHistory: postBootSt.searchHistory,
+      activityStats: currentLedger(),
+    });
+    if (backfilled !== postBootSt.historyArchive) {
+      get().runWithoutUndo(() => set({ historyArchive: backfilled }));
+      scheduleLongHistorySave();
+    }
 
     // Extras wait until what the user is looking at has arrived
     window.setTimeout(() => {
@@ -2630,8 +3152,36 @@ const store = create<ViewerStoreState>((set, get) => ({
 
   setSearchMediaFilter: (filter) =>
     set((state) => ({
-      searchView: { ...state.searchView, mediaFilter: filter },
+      searchView: {
+        ...state.searchView,
+        mediaFilter: filter,
+        mediaTypes: mediaTypesFromLegacy(filter),
+      },
     })),
+
+  setSearchMediaTypes: (types) =>
+    set((state) => {
+      const normalized = normalizeMediaTypes(types);
+      return {
+        searchView: {
+          ...state.searchView,
+          mediaTypes: normalized,
+          mediaFilter: toLegacyMediaFilter(normalized),
+        },
+      };
+    }),
+
+  toggleSearchMediaType: (token) =>
+    set((state) => {
+      const next = toggleMediaTypeToken(state.searchView.mediaTypes, token);
+      return {
+        searchView: {
+          ...state.searchView,
+          mediaTypes: next,
+          mediaFilter: toLegacyMediaFilter(next),
+        },
+      };
+    }),
 
   closeSearchView: () => {
     if (get().navStack.length > 0) {
@@ -2698,6 +3248,7 @@ const store = create<ViewerStoreState>((set, get) => ({
     saveLocalAccountSnapshot(null);
     feedMemoryCache.clear();
     void clearSavedFeeds();
+    void clearSourceCatalog();
     // IMPORTANT: Never touch or reset activityStats when disconnecting an account!
     set((state) => ({
       account: {
@@ -2739,12 +3290,14 @@ const store = create<ViewerStoreState>((set, get) => ({
       activeSubreddit: null,
       activeSubredditAbout: null,
       activeFlairFilters: [],
+      excludedFlairFilters: [],
+      pendingNewCommunitiesCount: 0,
       subFilter: null,
       sortMode: resolvedSort.sort,
       timeWindow: resolvedSort.timeWindow,
       visibleCount: INITIAL_VISIBLE_COUNT,
       lockedOrderIds: [],
-      sweptReadIds: new Set<string>(),
+      reverseOrder: state.anchorClimbActive ? false : state.reverseOrder,
       windowAnchor: null,
       anchorClimbActive: false,
       mobileSheetOpen: 'none',
@@ -2779,12 +3332,14 @@ const store = create<ViewerStoreState>((set, get) => ({
       activeSubreddit: clean,
       activeSubredditAbout: subAboutCache.get(clean) || null,
       activeFlairFilters: [],
+      excludedFlairFilters: [],
+      pendingNewCommunitiesCount: 0,
       subFilter: null,
       sortMode: resolvedSort.sort,
       timeWindow: resolvedSort.timeWindow,
       visibleCount: INITIAL_VISIBLE_COUNT,
       lockedOrderIds: [],
-      sweptReadIds: new Set<string>(),
+      reverseOrder: st.anchorClimbActive ? false : st.reverseOrder,
       windowAnchor: null,
       anchorClimbActive: false,
       commandOpen: false,
@@ -2878,17 +3433,53 @@ const store = create<ViewerStoreState>((set, get) => ({
     }
   },
 
-  setFlairFilters: (flairs) => set({ activeFlairFilters: flairs, ...FRESH_FILTER }),
+  setFlairFilters: (flairs) => {
+    const includeKeys = new Set(flairs.map(flairKey));
+    set((cur) => ({
+      activeFlairFilters: flairs,
+      excludedFlairFilters: cur.excludedFlairFilters.filter((f) => !includeKeys.has(flairKey(f))),
+      ...FRESH_FILTER,
+    }));
+  },
   toggleFlairFilter: (flair) => {
     const key = flairKey(flair);
     const current = get().activeFlairFilters;
     const without = current.filter((f) => flairKey(f) !== key);
     get().setFlairFilters(without.length < current.length ? without : [...current, flair]);
   },
+  setExcludedFlairFilters: (flairs) => {
+    const excludeKeys = new Set(flairs.map(flairKey));
+    set((cur) => ({
+      excludedFlairFilters: flairs,
+      activeFlairFilters: cur.activeFlairFilters.filter((f) => !excludeKeys.has(flairKey(f))),
+      ...FRESH_FILTER,
+    }));
+  },
+  toggleExcludeFlairFilter: (flair) => {
+    const key = flairKey(flair);
+    const current = get().excludedFlairFilters;
+    const without = current.filter((f) => flairKey(f) !== key);
+    get().setExcludedFlairFilters(without.length < current.length ? without : [...current, flair]);
+  },
+  setGroupByFlair: (on) => set({ groupByFlair: on }),
   loadSubFlairs: async (sub) => {
-    if (get().subFlairs[sub] || sub === 'popular' || sub === 'all' || sub.startsWith('u_')) return;
-    const flairs = await apiClient.fetchSubFlairs(sub).catch(() => null);
-    if (flairs) set((st) => ({ subFlairs: { ...st.subFlairs, [sub]: flairs } }));
+    const norm = normalizeSubKey(sub);
+    if (!norm || get().subFlairs[norm] || norm === 'popular' || norm === 'all' || norm.startsWith('u_')) return;
+    const flairs = await apiClient.fetchSubFlairs(norm).catch(() => null);
+    if (flairs) set((st) => ({ subFlairs: { ...st.subFlairs, [norm]: flairs } }));
+  },
+  loadMultiSubFlairs: async (subs) => {
+    const known = get().subFlairs;
+    const targets = Array.from(new Set(subs.map(normalizeSubKey)))
+      .filter((s) => s && !known[s] && s !== 'popular' && s !== 'all' && !s.startsWith('u_'))
+      .slice(0, 12);
+    if (targets.length === 0) return;
+    await Promise.allSettled(
+      targets.map(async (sub) => {
+        const flairs = await apiClient.fetchSubFlairs(sub).catch(() => null);
+        if (flairs) set((st) => ({ subFlairs: { ...st.subFlairs, [sub]: flairs } }));
+      }),
+    );
   },
   setNsfwFilter: (filter) => set({ nsfwFilter: filter, ...FRESH_FILTER }),
 
@@ -2901,14 +3492,22 @@ const store = create<ViewerStoreState>((set, get) => ({
             [st.activeSubreddit]: { sort: sort, timeWindow: st.timeWindow },
           }
         : st.sortBySubreddit;
+    // Switching sort modes exits any active backwards-climb / reverse scroll so the user is never trapped
     set({
       sortMode: sort,
       visibleCount: INITIAL_VISIBLE_COUNT,
       lockedOrderIds: [],
+      pendingNewCommunitiesCount: 0,
+      reverseOrder: false,
       windowAnchor: null,
       anchorClimbActive: false,
+      pendingScrollAnchor: null,
       sortBySubreddit: nextSortBySub,
     });
+    if (typeof document !== 'undefined') {
+      const scrollEl = document.getElementById('viewer-main-scroll');
+      if (scrollEl) scrollEl.scrollTop = 0;
+    }
     if (st.settings.rememberSortPerSub && st.activeSubreddit) {
       persistLightweightPrefs(get());
     }
@@ -2924,8 +3523,6 @@ const store = create<ViewerStoreState>((set, get) => ({
       isWiderTimeWindow(st.timeWindow, t)
     ) {
       const currentRanked = st.getRankedFeedPosts();
-      // Always capture the canonical #1 (highest-ranked) post of the narrower window,
-      // which is at the end when reverseOrder is already active and at index 0 otherwise.
       const topPost =
         st.reverseOrder && currentRanked.length > 0
           ? currentRanked[currentRanked.length - 1]
@@ -2950,14 +3547,23 @@ const store = create<ViewerStoreState>((set, get) => ({
           }
         : st.sortBySubreddit;
 
+    const exitingClimb = !capturedAnchor && st.anchorClimbActive;
+
     set({
       timeWindow: t,
       visibleCount: INITIAL_VISIBLE_COUNT,
       lockedOrderIds: [],
+      pendingNewCommunitiesCount: 0,
+      reverseOrder: exitingClimb ? false : st.reverseOrder,
       windowAnchor: capturedAnchor,
       anchorClimbActive: Boolean(capturedAnchor && st.reverseOrder),
+      pendingScrollAnchor: exitingClimb ? null : st.pendingScrollAnchor,
       sortBySubreddit: nextSortBySub,
     });
+    if (exitingClimb && typeof document !== 'undefined') {
+      const scrollEl = document.getElementById('viewer-main-scroll');
+      if (scrollEl) scrollEl.scrollTop = 0;
+    }
     if (st.settings.rememberSortPerSub && st.activeSubreddit) {
       persistLightweightPrefs(get());
     }
@@ -2989,12 +3595,26 @@ const store = create<ViewerStoreState>((set, get) => ({
     const isMultiSubFeed = !prev.activeSubreddit && prev.getActiveSubreddits().length > 1;
     const rawToggled = (prev.algorithm === 'raw') !== (algo === 'raw');
     const needsReload = isMultiSubFeed && rawToggled;
-    set({
-      algorithm: algo,
-      algorithmSeeds: nextSeeds,
-      lockedOrderIds: [],
-      visibleCount: INITIAL_VISIBLE_COUNT,
+
+    // 0ms mode switch: preserve each mode's own append-only FeedSession and reuse the loaded catalog
+    set((cur) => {
+      const draft: ViewerStoreState = {
+        ...cur,
+        algorithm: algo,
+        algorithmSeeds: nextSeeds,
+        lockedOrderIds: [],
+        visibleCount: INITIAL_VISIBLE_COUNT,
+      };
+      const nextSessions = ensureCommittedSession(draft);
+      return {
+        algorithm: algo,
+        algorithmSeeds: nextSeeds,
+        feedSessions: nextSessions,
+        lockedOrderIds: [],
+        visibleCount: INITIAL_VISIBLE_COUNT,
+      };
     });
+    scheduleDurableLedgerSave();
     if (needsReload) {
       void get().loadActiveFeed(false);
     }
@@ -3006,27 +3626,201 @@ const store = create<ViewerStoreState>((set, get) => ({
     const nextSeed = generateFreshSeed();
     const nextSeeds = { ...st.algorithmSeeds, [seedKey]: nextSeed };
     saveAlgoSeeds(nextSeeds);
-    for (const k of Array.from(feedMemoryCache.keys())) {
-      if (k.startsWith(`${st.activeSubreddit ? `r/${st.activeSubreddit}` : st.activeFeedId}|`)) {
-        feedMemoryCache.delete(k);
-      }
-    }
-    set({
-      algorithmSeeds: nextSeeds,
-      lockedOrderIds: [],
-      visibleCount: INITIAL_VISIBLE_COUNT,
+
+    const hasLoadedPosts = st.loadedFeedHasPosts();
+    set((cur) => {
+      const draft: ViewerStoreState = {
+        ...cur,
+        algorithmSeeds: nextSeeds,
+        lockedOrderIds: [],
+        visibleCount: INITIAL_VISIBLE_COUNT,
+        pendingNewCommunitiesCount: 0,
+      };
+      const nextSessions = ensureCommittedSession(draft, { reset: true });
+      return {
+        algorithmSeeds: nextSeeds,
+        feedSessions: nextSessions,
+        lockedOrderIds: [],
+        visibleCount: INITIAL_VISIBLE_COUNT,
+        pendingNewCommunitiesCount: 0,
+      };
     });
+    scheduleDurableLedgerSave();
+
     const scrollEl = typeof document !== 'undefined' ? document.getElementById('viewer-main-scroll') : null;
     if (scrollEl) scrollEl.scrollTop = 0;
-    await get().loadActiveFeed(true);
-    get().pushToast({ message: 'Shuffled a fresh random order.', tone: 'info' });
+
+    // Only hit Reddit if we don't have posts in the catalog yet; otherwise reshuffling is instant & local!
+    if (!hasLoadedPosts) {
+      await get().loadActiveFeed(true);
+    }
+    get().pushToast({ message: 'Shuffled a fresh order from your communities.', tone: 'info' });
+  },
+
+  sampleMoreCommunities: async () => {
+    const st = get();
+    const plan = planFeed(st);
+    if (!plan || plan.mode !== 'subs') return;
+    const batch = st.pendingSubs.slice(0, 24);
+    if (batch.length === 0) {
+      get().pushToast({ message: 'All communities in this feed have already been sampled.', tone: 'info' });
+      return;
+    }
+    const reqId = feedRequestSeq;
+    const isCurrent = () => reqId === feedRequestSeq;
+    set({ feedRefreshing: true });
+    try {
+      const resp = await requestFeed(plan, batch, { limit: 100 });
+      if (!isCurrent()) return;
+      if (resp.source !== 'seed') {
+        applyListing(plan, resp, { asked: batch, isBackgroundWave: true });
+        get().pushToast({
+          message: `Sampled ${batch.length} more communities into your catalog.`,
+          tone: 'success',
+        });
+      } else {
+        const errMap = 'errorsBySub' in resp ? resp.errorsBySub : {};
+        set((cur) => {
+          const settled = new Set(batch.map(normalizeSubKey));
+          const nextErrors = { ...cur.errorsBySub };
+          for (const s of settled) nextErrors[s] = errMap[s] || 'Temporary fetch error';
+          return {
+            errorsBySub: nextErrors,
+            pendingSubs: cur.pendingSubs.filter((s) => !settled.has(s)),
+          };
+        });
+        get().pushToast({ message: 'Some communities could not be reached right now.', tone: 'error' });
+      }
+    } catch {
+      get().pushToast({ message: 'Could not sample more communities right now.', tone: 'error' });
+    } finally {
+      if (isCurrent()) set({ feedRefreshing: false });
+    }
+  },
+
+  sampleAllCommunities: async () => {
+    const st = get();
+    const plan = planFeed(st);
+    if (!plan || plan.mode !== 'subs') return;
+
+    // Also queue any transiently failed subs (excluding permanent 403/404 dead ends)
+    const retryable = Object.entries(st.errorsBySub)
+      .filter(([, msg]) => !/\b(403|404|forbidden|not found|banned|private)\b/i.test(msg))
+      .map(([sub]) => normalizeSubKey(sub))
+      .filter((s) => plan.subs.includes(s));
+
+    if (retryable.length > 0) {
+      set((cur) => {
+        const nextErrors = { ...cur.errorsBySub };
+        for (const s of retryable) delete nextErrors[s];
+        return {
+          errorsBySub: nextErrors,
+          pendingSubs: Array.from(new Set([...cur.pendingSubs, ...retryable])),
+        };
+      });
+    }
+
+    const totalPending = get().pendingSubs.length;
+    if (totalPending === 0) {
+      get().pushToast({ message: 'All communities in this feed are already sampled.', tone: 'info' });
+      return;
+    }
+
+    if (get().samplingAll) return;
+
+    const reqId = feedRequestSeq;
+    const isCurrent = () => reqId === feedRequestSeq;
+    set({ samplingAllStopped: false, samplingAll: true });
+    await continueFeed(plan, isCurrent, undefined, { ignoreStopFlag: false });
+    if (isCurrent() && !get().samplingAllStopped && get().pendingSubs.length === 0) {
+      get().pushToast({ message: 'Finished sampling all communities into your catalog.', tone: 'success' });
+    }
+  },
+
+  stopSamplingAll: () => {
+    set({
+      samplingAllStopped: true,
+      samplingAll: false,
+      backgroundSamplingPausedUntil: null,
+    });
+    get().pushToast({ message: 'Paused community sampling. Resume anytime with Sample all.', tone: 'info' });
+  },
+
+  retryFailedCommunities: async () => {
+    const st = get();
+    const plan = planFeed(st);
+    if (!plan || plan.mode !== 'subs') return;
+    const failed = Object.keys(st.errorsBySub)
+      .map(normalizeSubKey)
+      .filter((s) => plan.subs.includes(s));
+    if (failed.length === 0) return;
+
+    set((cur) => {
+      const nextErrors = { ...cur.errorsBySub };
+      for (const s of failed) delete nextErrors[s];
+      return {
+        errorsBySub: nextErrors,
+        pendingSubs: Array.from(new Set([...cur.pendingSubs, ...failed])),
+        samplingAllStopped: false,
+      };
+    });
+    const reqId = feedRequestSeq;
+    const isCurrent = () => reqId === feedRequestSeq;
+    await continueFeed(plan, isCurrent);
+  },
+
+  applyPendingNewCommunities: () => {
+    set((cur) => {
+      const draft: ViewerStoreState = {
+        ...cur,
+        visibleCount: INITIAL_VISIBLE_COUNT,
+        lockedOrderIds: [],
+        pendingNewCommunitiesCount: 0,
+      };
+      const nextSessions = ensureCommittedSession(draft, { reset: true });
+      return {
+        feedSessions: nextSessions,
+        visibleCount: INITIAL_VISIBLE_COUNT,
+        lockedOrderIds: [],
+        pendingNewCommunitiesCount: 0,
+      };
+    });
+    scheduleDurableLedgerSave();
+    const scrollEl = typeof document !== 'undefined' ? document.getElementById('viewer-main-scroll') : null;
+    if (scrollEl) scrollEl.scrollTo({ top: 0, behavior: 'smooth' });
   },
 
   setMediaFilter: (filter) =>
     set({
       mediaFilter: filter,
+      mediaTypes: mediaTypesFromLegacy(filter),
       ...FRESH_FILTER,
     }),
+  setMediaTypes: (types) => {
+    const normalized = normalizeMediaTypes(types);
+    set({
+      mediaTypes: normalized,
+      mediaFilter: toLegacyMediaFilter(normalized),
+      ...FRESH_FILTER,
+    });
+  },
+  toggleMediaType: (token) =>
+    set((cur) => {
+      const next = toggleMediaTypeToken(cur.mediaTypes, token);
+      return {
+        mediaTypes: next,
+        mediaFilter: toLegacyMediaFilter(next),
+        ...FRESH_FILTER,
+      };
+    }),
+  setMediaPreset: (preset) => {
+    const next = preset === 'media' ? [...VISUAL_MEDIA_TYPES] : [];
+    set({
+      mediaTypes: next,
+      mediaFilter: toLegacyMediaFilter(next),
+      ...FRESH_FILTER,
+    });
+  },
   setHasSoundOnly: (on) => set({ hasSoundOnly: on, ...FRESH_FILTER }),
   setDurationFilter: (dur) => set({ durationFilter: dur, ...FRESH_FILTER }),
   setInlineQuery: (q) =>
@@ -3043,9 +3837,12 @@ const store = create<ViewerStoreState>((set, get) => ({
       excludeWords: '',
       minScore: 0,
       mediaFilter: 'all',
+      mediaTypes: [],
       hasSoundOnly: false,
       durationFilter: 'all',
       activeFlairFilters: [],
+      excludedFlairFilters: [],
+      groupByFlair: false,
       nsfwFilter: 'all',
       subFilter: null,
       ...FRESH_FILTER,
@@ -3059,10 +3856,16 @@ const store = create<ViewerStoreState>((set, get) => ({
       timeWindow: 'all',
       algorithm: 'raw',
       lockedOrderIds: [],
+      reverseOrder: false,
       windowAnchor: null,
       anchorClimbActive: false,
+      pendingScrollAnchor: null,
       visibleCount: INITIAL_VISIBLE_COUNT,
     });
+    if (typeof document !== 'undefined') {
+      const scrollEl = document.getElementById('viewer-main-scroll');
+      if (scrollEl) scrollEl.scrollTop = 0;
+    }
     if (st.activeSubreddit && st.settings.rememberSortPerSub) {
       const key = normalizeSubKey(st.activeSubreddit);
       set((state) => ({
@@ -3086,6 +3889,7 @@ const store = create<ViewerStoreState>((set, get) => ({
       return {
         reverseOrder: nextReverse,
         anchorClimbActive: nextReverse ? Boolean(state.windowAnchor) : false,
+        windowAnchor: nextReverse ? state.windowAnchor : null,
         lockedOrderIds: [],
       };
     });
@@ -3121,6 +3925,36 @@ const store = create<ViewerStoreState>((set, get) => ({
     });
   },
 
+  exitReverseScroll: () => {
+    set({
+      reverseOrder: false,
+      anchorClimbActive: false,
+      windowAnchor: null,
+      pendingScrollAnchor: null,
+      lockedOrderIds: [],
+      visibleCount: INITIAL_VISIBLE_COUNT,
+    });
+    if (typeof document !== 'undefined') {
+      const scrollEl = document.getElementById('viewer-main-scroll');
+      if (scrollEl) {
+        scrollEl.scrollTo({ top: 0, behavior: 'auto' });
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          const el = document.getElementById('viewer-main-scroll');
+          if (el) el.scrollTop = 0;
+        });
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+    get().pushToast({
+      message: 'Exited backwards scroll — back to #1 at top.',
+      tone: 'info',
+    });
+  },
+
   activateWindowAnchorClimb: () => {
     const anchor = get().windowAnchor;
     if (!anchor) return;
@@ -3140,7 +3974,7 @@ const store = create<ViewerStoreState>((set, get) => ({
       });
     }
     get().pushToast({
-      message: `Positioned at Top·${anchor.fromWindow} #1 — scroll down to climb to Top·${anchor.toWindow} #1, or up for more.`,
+      message: `Positioned at Top·${anchor.fromWindow} #1 — scroll down to climb to Top·${anchor.toWindow} #1, or exit anytime from the menu.`,
       tone: 'info',
     });
   },
@@ -3194,6 +4028,7 @@ const store = create<ViewerStoreState>((set, get) => ({
       },
       pendingScrollAnchor: anchorPostId ? { postId: anchorPostId, topOffset: anchorTopOffset } : null,
     });
+    scheduleDurableLedgerSave();
     get().pushToast({
       message: `Hid ${toSweep.length} read post${toSweep.length === 1 ? '' : 's'}.`,
       tone: 'info',
@@ -3234,6 +4069,18 @@ const store = create<ViewerStoreState>((set, get) => ({
         readSweepSnapshot: null,
         pendingScrollAnchor: anchorId ? { postId: anchorId, topOffset: offset } : null,
       };
+    });
+    scheduleDurableLedgerSave();
+  },
+
+  restoreSweptReadPosts: () => {
+    const count = get().sweptReadIds.size;
+    if (count === 0) return;
+    set({ sweptReadIds: new Set<string>(), readSweepSnapshot: null });
+    scheduleDurableLedgerSave();
+    get().pushToast({
+      message: `Restored ${count} hidden read post${count === 1 ? '' : 's'}.`,
+      tone: 'info',
     });
   },
 
@@ -3705,6 +4552,7 @@ const store = create<ViewerStoreState>((set, get) => ({
       const nextSeeds = { ...st.algorithmSeeds, [seedKey]: generateFreshSeed() };
       saveAlgoSeeds(nextSeeds);
       set({ algorithmSeeds: nextSeeds });
+      scheduleDurableLedgerSave();
     }
 
     if (!st.activeSubreddit) {
@@ -3717,33 +4565,101 @@ const store = create<ViewerStoreState>((set, get) => ({
     }
 
     const show = (snapshot: FeedSnapshot, extra: Partial<ViewerStoreState> = {}) =>
-      set({
-        ...snapshotState(snapshot),
-        loadedFeedKey: plan.key,
-        loadingFeed: false,
-        lockedOrderIds: position?.lockedOrderIds ?? [],
-        visibleCount: position?.visibleCount ?? INITIAL_VISIBLE_COUNT,
-        ...(position?.anchor && snapshot.loadedAt ? { pendingScrollAnchor: position.anchor } : {}),
-        ...extra,
+      set((cur) => {
+        const draft: ViewerStoreState = {
+          ...cur,
+          ...snapshotState(snapshot),
+          loadedFeedKey: plan.key,
+          visibleCount: position?.visibleCount ?? INITIAL_VISIBLE_COUNT,
+          ...extra,
+        };
+        const nextSessions = ensureCommittedSession(draft);
+        return {
+          ...snapshotState(snapshot),
+          feedSessions: nextSessions,
+          loadedFeedKey: plan.key,
+          loadingFeed: false,
+          lockedOrderIds: position?.lockedOrderIds ?? [],
+          visibleCount: position?.visibleCount ?? INITIAL_VISIBLE_COUNT,
+          ...(position?.anchor && snapshot.loadedAt ? { pendingScrollAnchor: position.anchor } : {}),
+          ...extra,
+        };
       });
 
+    set({ samplingAllStopped: false, samplingAll: false });
     let shown = refresh && st.loadedFeedKey === plan.key && Object.keys(st.postsBySub).length > 0;
+
+    // 1. In-memory snapshot check (0ms switch)
     if (!refresh) {
       const cached = feedMemoryCache.get(plan.key);
       if (cached) {
         show(cached);
         shown = true;
-        if (Date.now() - cached.loadedAt < feedMaxAgeMs(st.sortMode)) {
+        if (Date.now() - cached.loadedAt < feedMaxAgeMs(plan.sort, plan.t)) {
           void continueFeed(plan, isCurrent);
           return;
         }
       }
     }
+
+    // 2. Persistent per-source catalog warm start (`source|sort|t`, 48h Top All/Year, 10-25m live)
+    let coldWaveSubs = plan.firstWave;
+    let remainingPendingSubs = plan.subs;
+    if (!refresh && !shown && plan.mode === 'subs') {
+      const cat = await readCatalogEntries(plan.subs, plan.sort, plan.t);
+      if (!isCurrent()) return;
+      if (cat.hitSources.length > 0) {
+        const curState = get();
+        const entities = { ...curState.entities };
+        const postsBySub: Record<string, string[]> = {};
+        const exhaustedFromCat: string[] = [];
+        for (const sub of cat.hitSources) {
+          const posts = cat.postsBySub[sub] || [];
+          postsBySub[sub] = posts.map((p) => {
+            entities[p.fullName] = reconcilePostEntity(p, entities[p.fullName], curState.outbox);
+            return p.fullName;
+          });
+          if (!cat.cursorsBySub[sub]) exhaustedFromCat.push(sub);
+        }
+        const catalogSnap: FeedSnapshot = {
+          postsBySub,
+          cursorsBySub: cat.cursorsBySub,
+          exhaustedSubs: exhaustedFromCat,
+          errorsBySub: {},
+          homeAfterCursor: null,
+          nativeOrder: {},
+          pendingSubs: cat.missingSources,
+          dataSource: 'reddit-app',
+          loadedAt: Date.now(),
+        };
+        rememberFeed(plan.key, catalogSnap);
+        const mergedMedians = { ...curState.historicalMedians, ...cat.mediansBySub };
+        show(catalogSnap, { entities, historicalMedians: mergedMedians });
+        shown = true;
+        remainingPendingSubs = cat.missingSources;
+        coldWaveSubs = cat.missingSources.slice(0, FIRST_WAVE_SOLO);
+
+        // Warm start succeeds with zero blocking requests once we have enough sources!
+        const warmThreshold = Math.min(FIRST_WAVE_MIN_ARRIVALS, plan.subs.length);
+        if (cat.hitSources.length >= warmThreshold || cat.missingSources.length === 0) {
+          if (cat.missingSources.length > 0) {
+            void continueFeed(plan, isCurrent);
+          }
+          return;
+        }
+      }
+    }
+
     if (!shown) show(emptySnapshot(), { loadingFeed: true, pendingScrollAnchor: null });
     else set(refresh ? { loadingFeed: true } : { feedRefreshing: true });
 
-    // The network starts at once; a copy saved on this device usually wins the race
-    const firstAnswer = requestFeed(plan, plan.firstWave, { refresh: refresh || shown }).then(
+    // 3. Cold start: fetch 12 solo sources in parallel, render at 8 arrivals or 1.5s
+    const firstAnswer = requestFeed(plan, coldWaveSubs, {
+      refresh: refresh || shown,
+      limit: 100,
+      minArrivals: plan.mode === 'subs' ? Math.min(FIRST_WAVE_MIN_ARRIVALS, coldWaveSubs.length) : undefined,
+      softDeadlineMs: plan.mode === 'subs' ? SOFT_DEADLINE_MS : undefined,
+    }).then(
       (resp) => ({ resp, err: null }),
       (err: unknown) => ({ resp: null, err }),
     );
@@ -3777,14 +4693,16 @@ const store = create<ViewerStoreState>((set, get) => ({
       return;
     }
 
-    const stale = new Set(shown ? Object.keys(get().postsBySub) : []);
-    const atTop = getMainScrollTop() < 160 && !get().reelContext;
+    const stale = new Set(shown && refresh ? Object.keys(get().postsBySub) : []);
+    // NEVER auto-reset the feed order on cache expiry or scroll-at-top!
+    // Only an explicit `refresh === true` replaces the append-only FeedSession.
     applyListing(plan, resp, {
-      asked: plan.firstWave,
+      asked: coldWaveSubs,
       stale,
       fresh: true,
-      pendingSubs: plan.subs,
-      resetView: refresh || (position ? false : !shown || atTop),
+      pendingSubs: remainingPendingSubs,
+      resetView: refresh,
+      isBackgroundWave: shown && !refresh,
     });
     await continueFeed(plan, isCurrent, stale);
     if (isCurrent()) set({ feedRefreshing: false });
@@ -3799,7 +4717,11 @@ const store = create<ViewerStoreState>((set, get) => ({
     if ((st.rateLimitRemaining ?? 100) < 80 || prefetching.size >= 2) return;
     prefetching.add(plan.key);
     try {
-      const resp = await requestFeed(plan, plan.firstWave, {});
+      const resp = await requestFeed(plan, plan.firstWave, {
+        limit: 100,
+        minArrivals: plan.mode === 'subs' ? Math.min(FIRST_WAVE_MIN_ARRIVALS, plan.firstWave.length) : undefined,
+        softDeadlineMs: SOFT_DEADLINE_MS,
+      });
       if (resp.source === 'seed' || feedMemoryCache.has(plan.key)) return;
       const merged = mergeListings(
         emptySnapshot(plan.subs),
@@ -3834,12 +4756,24 @@ const store = create<ViewerStoreState>((set, get) => ({
       if (!isCurrent()) return;
     }
     const reverseAnchor = get().reverseOrder ? captureVisiblePostAnchor() : null;
-    set((cur) => ({
-      loadingMore: false,
-      visibleCount: Math.min(cur.visibleCount, cur.getRankedFeedPosts().length) + PAGE_INCREMENT,
-      lockedOrderIds: seenPostIds(cur),
-      ...(reverseAnchor?.postId ? { pendingScrollAnchor: scrollAnchorOf(reverseAnchor) } : {}),
-    }));
+    set((cur) => {
+      const nextVisible = Math.min(cur.visibleCount, cur.getRankedFeedPosts().length) + PAGE_INCREMENT;
+      // Extend the append-only FeedSession whenever fewer than 2 blocks remain committed below the viewport
+      const sessionKey = activeFeedSessionKey(cur);
+      const existing = cur.feedSessions[sessionKey];
+      const needsExtend = !existing || existing.committed.length < nextVisible + SESSION_BLOCK_SIZE * 2;
+      const nextSessions = needsExtend
+        ? ensureCommittedSession(cur, { targetTotal: nextVisible + SESSION_BLOCK_SIZE * 2 })
+        : cur.feedSessions;
+      return {
+        loadingMore: false,
+        visibleCount: nextVisible,
+        feedSessions: nextSessions,
+        lockedOrderIds: seenPostIds(cur),
+        ...(reverseAnchor?.postId ? { pendingScrollAnchor: scrollAnchorOf(reverseAnchor) } : {}),
+      };
+    });
+    scheduleDurableLedgerSave();
     void deepenFeed(plan, isCurrent, get().visibleCount + DEPTH_MARGIN);
   },
 
@@ -4456,11 +5390,13 @@ const store = create<ViewerStoreState>((set, get) => ({
       includeWords: st.inlineQuery,
       excludeWords: st.excludeWords,
       mediaFilter: st.mediaFilter,
+      mediaTypes: st.mediaTypes.length > 0 ? [...st.mediaTypes] : undefined,
       minScore: st.minScore,
       hasSoundOnly: st.hasSoundOnly,
       durationFilter: st.durationFilter,
       nsfwFilter: st.nsfwFilter,
       flairs: st.activeFlairFilters,
+      excludedFlairs: st.excludedFlairFilters.length > 0 ? [...st.excludedFlairFilters] : undefined,
     };
     set((state) => ({ filterPresets: [...state.filterPresets, preset] }));
     persistLightweightPrefs(get());
@@ -4470,15 +5406,21 @@ const store = create<ViewerStoreState>((set, get) => ({
   applyFilterPreset: (presetId) => {
     const preset = get().filterPresets.find((p) => p.id === presetId);
     if (!preset) return;
+    const restoredTypes =
+      Array.isArray(preset.mediaTypes) && preset.mediaTypes.length > 0
+        ? normalizeMediaTypes(preset.mediaTypes)
+        : mediaTypesFromLegacy(preset.mediaFilter);
     set({
       inlineQuery: preset.includeWords,
       excludeWords: preset.excludeWords,
-      mediaFilter: preset.mediaFilter,
+      mediaTypes: restoredTypes,
+      mediaFilter: toLegacyMediaFilter(restoredTypes),
       minScore: preset.minScore,
       hasSoundOnly: Boolean(preset.hasSoundOnly),
       durationFilter: preset.durationFilter || 'all',
       nsfwFilter: preset.nsfwFilter || 'all',
       activeFlairFilters: preset.flairs || [],
+      excludedFlairFilters: preset.excludedFlairs || [],
       ...FRESH_FILTER,
     });
   },
@@ -4501,21 +5443,48 @@ const store = create<ViewerStoreState>((set, get) => ({
       return { viewedMediaUrls: next };
     });
     persistLightweightPrefs(get());
+    scheduleDurableLedgerSave();
   },
 
   recordPostView: (post) => {
     if (post.origin) return;
     const st = get();
-    if (st.incognitoMode || !st.settings.enableStatsTracking) return;
+    if (st.incognitoMode) return;
+    set((state) => {
+      let next = recordPostInHistory(state.historyArchive, post, 'feed');
+      next = recordSubredditInHistory(next, post.subreddit, {
+        over18: post.over18,
+        incrementVisit: false,
+        incrementPost: true,
+      });
+      if (post.author && post.author !== '[deleted]') {
+        next = recordUserInHistory(next, post.author, {
+          over18: post.over18,
+          incrementVisit: false,
+          incrementPost: true,
+        });
+      }
+      return { historyArchive: next };
+    });
+    scheduleLongHistorySave();
+    if (!st.settings.enableStatsTracking) return;
     persistStatsLedger(updateCurrentDeviceBucket(currentLedger(), (b) => recordPostViewInBucket(b, post)));
     get().recordViewedMedia(post);
   },
 
   recordSubVisit: (sub, over18 = false) => {
     const st = get();
-    if (st.incognitoMode || !st.settings.enableStatsTracking) return;
+    if (st.incognitoMode) return;
     const key = normalizeSubKey(sub);
     if (!key) return;
+    set((state) => ({
+      historyArchive: recordSubredditInHistory(state.historyArchive, key, {
+        over18,
+        incrementVisit: true,
+      }),
+    }));
+    scheduleLongHistorySave();
+    if (!st.settings.enableStatsTracking) return;
     persistStatsLedger(
       updateCurrentDeviceBucket(currentLedger(), (b) => {
         const prev = b.subVisits[key] || { visits: 0, postsViewed: 0, over18 };
@@ -4537,7 +5506,12 @@ const store = create<ViewerStoreState>((set, get) => ({
 
   recordFeedVisit: (feedId, name) => {
     const st = get();
-    if (st.incognitoMode || !st.settings.enableStatsTracking) return;
+    if (st.incognitoMode) return;
+    set((state) => ({
+      historyArchive: recordFeedInHistory(state.historyArchive, feedId, name),
+    }));
+    scheduleLongHistorySave();
+    if (!st.settings.enableStatsTracking) return;
     persistStatsLedger(
       updateCurrentDeviceBucket(currentLedger(), (b) => {
         const prev = b.feedVisits[feedId] || { name, visits: 0 };
@@ -4555,9 +5529,16 @@ const store = create<ViewerStoreState>((set, get) => ({
 
   recordUserVisit: (username) => {
     const st = get();
-    if (st.incognitoMode || !st.settings.enableStatsTracking) return;
+    if (st.incognitoMode) return;
     const key = username.trim().replace(/^u\//i, '').toLowerCase();
     if (!key || key === '[deleted]') return;
+    set((state) => ({
+      historyArchive: recordUserInHistory(state.historyArchive, username, {
+        incrementVisit: true,
+      }),
+    }));
+    scheduleLongHistorySave();
+    if (!st.settings.enableStatsTracking) return;
     persistStatsLedger(
       updateCurrentDeviceBucket(currentLedger(), (b) => {
         const prev = b.userVisits[key] || { visits: 0, postsViewed: 0 };
@@ -4585,10 +5566,40 @@ const store = create<ViewerStoreState>((set, get) => ({
 
   recordVideoWatchSec: (seconds, post) => {
     const st = get();
-    if (st.incognitoMode || !st.settings.enableStatsTracking || seconds <= 0) return;
+    if (st.incognitoMode || seconds <= 0) return;
+    if (post && !post.origin) {
+      set((state) => {
+        let next = recordWatchedMediaInHistory(state.historyArchive, post, seconds);
+        next = recordPostInHistory(next, post, 'reel');
+        return { historyArchive: next };
+      });
+      scheduleLongHistorySave();
+    }
+    if (!st.settings.enableStatsTracking) return;
     persistStatsLedger(
       updateCurrentDeviceBucket(currentLedger(), (b) => recordVideoWatchInBucket(b, seconds, post?.origin ? undefined : post)),
     );
+  },
+
+  removeHistoryItem: (category, key) => {
+    set((state) => ({
+      historyArchive: removeEntryFromArchive(state.historyArchive, category, key),
+    }));
+    scheduleLongHistorySave(true);
+  },
+
+  clearHistory: (category, sinceMs = 0) => {
+    set((state) => ({
+      historyArchive: clearHistoryArchive(state.historyArchive, category, sinceMs),
+    }));
+    scheduleLongHistorySave(true);
+    get().pushToast({
+      message:
+        category === 'all'
+          ? 'Cleared browsing history.'
+          : `Cleared ${category} history.`,
+      tone: 'info',
+    });
   },
 
   markCreatorVisited: (username) => {
@@ -4793,12 +5804,14 @@ const store = create<ViewerStoreState>((set, get) => ({
           : state.activeCommentsPost,
       outbox: [...state.outbox, mutation],
     }));
+    scheduleDurableLedgerSave();
 
     try {
       await apiClient.vote(post.fullName, nextLikes);
       set((state) => ({
         outbox: state.outbox.filter((m) => m.id !== mutId),
       }));
+      scheduleDurableLedgerSave();
     } catch (err) {
       // Rollback optimistic update on failure
       set((state) => ({
@@ -4812,6 +5825,7 @@ const store = create<ViewerStoreState>((set, get) => ({
             : state.activeCommentsPost,
         outbox: state.outbox.filter((m) => m.id !== mutId),
       }));
+      scheduleDurableLedgerSave();
       get().pushToast({
         message: err instanceof Error ? err.message : 'Vote could not be synced to Reddit.',
         tone: 'error',
@@ -4850,6 +5864,7 @@ const store = create<ViewerStoreState>((set, get) => ({
           : state.activeCommentsPost,
       outbox: [...state.outbox, mutation],
     }));
+    scheduleDurableLedgerSave();
 
     if (nextSaved) {
       persistLightweightPrefs(get());
@@ -4860,6 +5875,7 @@ const store = create<ViewerStoreState>((set, get) => ({
       set((state) => ({
         outbox: state.outbox.filter((m) => m.id !== mutId),
       }));
+      scheduleDurableLedgerSave();
       if (nextSaved) keepPosts([current]);
       else void dropKept(post.fullName);
       get().pushToast({
@@ -4874,6 +5890,7 @@ const store = create<ViewerStoreState>((set, get) => ({
         },
         outbox: state.outbox.filter((m) => m.id !== mutId),
       }));
+      scheduleDurableLedgerSave();
       get().pushToast({
         message: err instanceof Error ? err.message : 'Could not update saved state.',
         tone: 'error',
@@ -4903,6 +5920,7 @@ const store = create<ViewerStoreState>((set, get) => ({
       },
       outbox: [...state.outbox, mutation],
     }));
+    scheduleDurableLedgerSave();
 
     if (nextHidden) {
       get().pushToast({
@@ -4920,6 +5938,7 @@ const store = create<ViewerStoreState>((set, get) => ({
       set((state) => ({
         outbox: state.outbox.filter((m) => m.id !== mutId),
       }));
+      scheduleDurableLedgerSave();
     } catch (err) {
       set((state) => ({
         entities: {
@@ -4928,6 +5947,7 @@ const store = create<ViewerStoreState>((set, get) => ({
         },
         outbox: state.outbox.filter((m) => m.id !== mutId),
       }));
+      scheduleDurableLedgerSave();
       get().pushToast({
         message: err instanceof Error ? err.message : 'Could not hide post on Reddit.',
         tone: 'error',
@@ -4990,19 +6010,39 @@ const store = create<ViewerStoreState>((set, get) => ({
       const next = new Set(state.readPostIds);
       if (read) next.add(postId);
       else next.delete(postId);
-      return { readPostIds: next };
+      let historyArchive = state.historyArchive;
+      if (read) {
+        const entity =
+          state.entities[`t3_${postId}`] ||
+          Object.values(state.entities).find((p) => p.id === postId);
+        if (entity && !entity.origin) {
+          historyArchive = recordPostInHistory(historyArchive, entity, 'feed');
+        }
+      }
+      return { readPostIds: next, historyArchive };
     });
     persistLightweightPrefs(get());
+    scheduleDurableLedgerSave();
+    if (read) scheduleLongHistorySave();
   },
 
   markVisibleRead: (postIds) => {
     if (get().incognitoMode) return;
     set((state) => {
       const next = new Set(state.readPostIds);
-      postIds.forEach((id) => next.add(id));
-      return { readPostIds: next };
+      let historyArchive = state.historyArchive;
+      postIds.forEach((id) => {
+        next.add(id);
+        const entity = state.entities[`t3_${id}`];
+        if (entity && !entity.origin) {
+          historyArchive = recordPostInHistory(historyArchive, entity, 'feed');
+        }
+      });
+      return { readPostIds: next, historyArchive };
     });
     persistLightweightPrefs(get());
+    scheduleDurableLedgerSave();
+    scheduleLongHistorySave();
     get().pushToast({ message: `Marked ${postIds.length} posts as read.`, tone: 'info' });
   },
 
@@ -5080,8 +6120,14 @@ const store = create<ViewerStoreState>((set, get) => ({
     if (!input.query.trim()) return;
     set((state) => ({
       searchHistory: addEntryToHistory(state.searchHistory, input),
+      historyArchive: recordSearchInHistory(state.historyArchive, {
+        query: input.query,
+        scope: input.scopeSub ? 'subreddit' : 'all',
+        targetSub: input.scopeSub,
+      }),
     }));
     persistLightweightPrefs(get());
+    scheduleLongHistorySave();
   },
 
   removeSearchHistory: (idOrTerm) => {
@@ -5175,6 +6221,15 @@ const store = create<ViewerStoreState>((set, get) => ({
     }
     get().markPostRead(post.id, true);
     get().recordPostView(post);
+    if (!get().incognitoMode) {
+      set((state) => ({
+        historyArchive: recordCommentThreadInHistory(
+          recordPostInHistory(state.historyArchive, post, 'comments'),
+          post,
+        ),
+      }));
+      scheduleLongHistorySave();
+    }
     if (!get().activeCommentsPost) pushBrowserHistoryEntry();
     set({ activeCommentsPost: post, activeProfileUser: null });
   },
@@ -5321,7 +6376,19 @@ const store = create<ViewerStoreState>((set, get) => ({
     const clampedIdx = Math.max(0, Math.min(initialIndex, Math.max(0, posts.length - 1)));
     const st = get();
     const inFeed = new Set(st.section === 'feed' ? st.getRankedFeedPosts().map((p) => p.id) : []);
+    const openedPost = posts[clampedIdx];
+    const nextHistory =
+      openedPost && !openedPost.origin && !st.incognitoMode
+        ? ['video', 'gif', 'embed'].includes(openedPost.mediaKind)
+          ? recordWatchedMediaInHistory(
+              recordPostInHistory(st.historyArchive, openedPost, 'reel'),
+              openedPost,
+              0,
+            )
+          : recordPostInHistory(st.historyArchive, openedPost, 'reel')
+        : st.historyArchive;
     set({
+      historyArchive: nextHistory,
       reelContext: {
         posts,
         initialIndex: clampedIdx,
@@ -5331,13 +6398,29 @@ const store = create<ViewerStoreState>((set, get) => ({
         fromFeed: posts.length > 1 && posts.every((p) => inFeed.has(p.id)),
         openedAt: Date.now(),
       },
-      reelActivePostId: posts[clampedIdx]?.id ?? null,
+      reelActivePostId: openedPost?.id ?? null,
     });
+    if (nextHistory !== st.historyArchive) scheduleLongHistorySave();
   },
 
   setReelActivePostId: (postId) => {
-    if (get().reelActivePostId !== postId) {
-      set({ reelActivePostId: postId });
+    const st = get();
+    if (st.reelActivePostId !== postId) {
+      let nextHistory = st.historyArchive;
+      if (postId && !st.incognitoMode) {
+        const activePost = st.reelContext?.posts.find((p) => p.id === postId);
+        if (activePost && !activePost.origin) {
+          nextHistory = ['video', 'gif', 'embed'].includes(activePost.mediaKind)
+            ? recordWatchedMediaInHistory(
+                recordPostInHistory(st.historyArchive, activePost, 'reel'),
+                activePost,
+                0,
+              )
+            : recordPostInHistory(st.historyArchive, activePost, 'reel');
+        }
+      }
+      set({ reelActivePostId: postId, historyArchive: nextHistory });
+      if (nextHistory !== st.historyArchive) scheduleLongHistorySave();
     }
   },
 

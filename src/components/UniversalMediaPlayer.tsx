@@ -93,6 +93,7 @@ interface UniversalMediaPlayerProps {
   /** Sizes the video to a box chosen by the parent instead of the usual height limit. */
   boxStyle?: React.CSSProperties;
   boxCrops?: boolean;
+  boxStretches?: boolean;
   onAspect?: (aspect: number) => void;
   onSurfaceTap?: () => void;
   onOpenFullscreen?: () => void;
@@ -116,6 +117,7 @@ export function UniversalMediaPlayer({
   onSwipePastEdge,
   boxStyle,
   boxCrops = false,
+  boxStretches = false,
   onAspect,
   onSurfaceTap,
   onOpenFullscreen,
@@ -1687,7 +1689,7 @@ export function UniversalMediaPlayer({
               : fitMode === 'fit-height'
                 ? 'h-[calc(100dvh*var(--strip-zoom,1))] w-auto max-w-none block select-none'
                 : 'max-w-full max-h-[100dvh] w-full h-full object-contain select-none'
-            : `w-full ${boxStyle && boxCrops ? 'object-cover' : 'object-contain'} ${boxStyle ? '' : 'max-h-[75dvh]'}`
+            : `w-full ${boxStyle && boxStretches ? 'object-fill' : boxStyle && boxCrops ? 'object-cover' : 'object-contain'} ${boxStyle ? '' : 'max-h-[75dvh]'}`
       }
     />
   );

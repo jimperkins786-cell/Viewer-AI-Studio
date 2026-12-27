@@ -50,6 +50,11 @@ import {
   formatUiScalePercent,
   stepUiScale,
 } from '../core/uiScale';
+import {
+  MAX_AUTOFIT_MARGIN_PX,
+  MIN_AUTOFIT_MARGIN_PX,
+  clampAutoFitMargin,
+} from '../core/autoFit';
 import { usePostFilter } from '../hooks/usePostFilter';
 import { UndoRedoButtons } from './UndoRedoButtons';
 
@@ -64,9 +69,10 @@ const LAYOUT_OPTIONS: Array<{ id: LayoutMode; label: string; icon: React.ReactNo
 ];
 
 const AUTO_FIT_OPTIONS: Array<{ id: AutoFitDirection; label: string; title: string }> = [
-  { id: 'auto', label: 'Auto', title: 'As large as fits on screen, never cropped' },
-  { id: 'width', label: 'Horizontal', title: 'Always the full width of the feed' },
-  { id: 'height', label: 'Vertical', title: 'Always the full height of the screen; wide posts lose their sides' },
+  { id: 'auto', label: 'Auto', title: 'As large as fits on screen inside your border margin, never cropped' },
+  { id: 'width', label: 'Width', title: 'Always the full width inside your border margin' },
+  { id: 'height', label: 'Height', title: 'Always the full height inside your border margin; wide posts crop sides' },
+  { id: 'stretch', label: 'Stretch', title: 'Stretch media to fill both width and height up to your border margin' },
 ];
 
 const QUALITY_OPTIONS: Array<{ id: MediaQuality; label: string; hint: string }> = [
@@ -86,6 +92,7 @@ export function RightControlDrawer() {
     activeSubreddit,
     activeUserPage,
     entities,
+    historyArchive,
     libraryTab,
     libraryItems,
     searchView,
@@ -94,7 +101,9 @@ export function RightControlDrawer() {
     resetAlgorithmOrder,
     openRandomSubreddit,
     reverseOrder,
+    anchorClimbActive,
     toggleReverseOrder,
+    exitReverseScroll,
     readPostIds,
     sweepReadPostsInPlace,
     filterBarOpen,
@@ -150,6 +159,7 @@ export function RightControlDrawer() {
 
   const currentSectionTitle = (() => {
     if (section === 'library') return `Library · ${libraryTab}`;
+    if (section === 'history') return 'History';
     if (section === 'user' && activeUserPage) return `u/${activeUserPage}`;
     if (section === 'search') return searchView.query ? `Search: ${searchView.query}` : 'Search';
     if (section === 'creators') return 'Creators';
@@ -167,6 +177,11 @@ export function RightControlDrawer() {
 
   const getActiveSectionPosts = () => {
     if (section === 'feed') return getRankedFeedPosts();
+    if (section === 'history') {
+      return Object.values(historyArchive.posts)
+        .sort((a, b) => b.viewedAt - a.viewedAt)
+        .map((e) => entities[e.fullName] || e.post);
+    }
     if (section === 'library') {
       if (libraryTab === 'read') {
         return Object.values(entities).filter((p) => readPostIds.has(p.id));
@@ -406,6 +421,24 @@ export function RightControlDrawer() {
             >
               Feed &amp; Navigation
             </div>
+            {(reverseOrder || anchorClimbActive) && (
+              <button
+                type="button"
+                data-testid="right-menu-exit-reverse-scroll-btn"
+                onClick={() => {
+                  exitReverseScroll();
+                  close();
+                }}
+                className="w-full px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                style={{
+                  backgroundColor: 'var(--accent)',
+                  color: 'var(--accent-fg)',
+                }}
+              >
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                <span>Exit Backwards Scroll · Back to #1</span>
+              </button>
+            )}
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
@@ -413,10 +446,6 @@ export function RightControlDrawer() {
                 aria-pressed={reverseOrder}
                 onClick={() => {
                   toggleReverseOrder();
-                  pushToast({
-                    message: !reverseOrder ? 'Reverse scroll enabled.' : 'Standard scroll restored.',
-                    tone: 'info',
-                  });
                 }}
                 className="px-3 py-2.5 rounded-xl border flex items-center gap-2 text-left text-xs font-medium transition-colors"
                 style={{
@@ -752,32 +781,79 @@ export function RightControlDrawer() {
             </div>
 
             {settings.layoutMode === 'autofit' && (
-              <div
-                role="group"
-                aria-label="Auto-fit direction"
-                data-testid="autofit-direction"
-                className="flex p-0.5 rounded-xl border"
-                style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-              >
-                {AUTO_FIT_OPTIONS.map((opt) => {
-                  const active = settings.autoFitDirection === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      aria-pressed={active}
-                      title={opt.title}
-                      onClick={() => updateSettings({ autoFitDirection: opt.id })}
-                      className="flex-1 min-h-[34px] rounded-[10px] text-[11px] font-medium transition-colors"
-                      style={{
-                        backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
-                        color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
+              <div className="space-y-2">
+                <div
+                  role="group"
+                  aria-label="Auto-fit direction"
+                  data-testid="autofit-direction"
+                  className="grid grid-cols-4 p-0.5 rounded-xl border gap-0.5"
+                  style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                >
+                  {AUTO_FIT_OPTIONS.map((opt) => {
+                    const active = settings.autoFitDirection === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        title={opt.title}
+                        onClick={() => updateSettings({ autoFitDirection: opt.id })}
+                        className="min-h-[34px] rounded-[10px] text-[11px] font-medium transition-colors"
+                        style={{
+                          backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
+                          color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div
+                  className="px-2.5 py-2 rounded-xl border space-y-1.5"
+                  style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span style={{ color: 'var(--text-secondary)' }}>Screen border margin</span>
+                    <span className="font-mono-tabular font-semibold" style={{ color: 'var(--accent)' }}>
+                      {clampAutoFitMargin(settings.autoFitMarginPx) === 0
+                        ? '0px (Exact)'
+                        : `${clampAutoFitMargin(settings.autoFitMarginPx)}px`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Auto-fit outer border margin"
+                    min={MIN_AUTOFIT_MARGIN_PX}
+                    max={MAX_AUTOFIT_MARGIN_PX}
+                    step={2}
+                    value={clampAutoFitMargin(settings.autoFitMarginPx)}
+                    onChange={(e) =>
+                      updateSettings({ autoFitMarginPx: clampAutoFitMargin(Number(e.target.value)) })
+                    }
+                    className="w-full accent-[var(--accent)]"
+                  />
+                  <div className="flex items-center gap-1">
+                    {[0, 12, 24, 48].map((px) => {
+                      const active = clampAutoFitMargin(settings.autoFitMarginPx) === px;
+                      return (
+                        <button
+                          key={px}
+                          type="button"
+                          onClick={() => updateSettings({ autoFitMarginPx: px })}
+                          className="flex-1 py-0.5 rounded-md border text-[10.5px] font-mono-tabular"
+                          style={{
+                            backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
+                            borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                            color: active ? 'var(--accent)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {px}px
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             )}
 

@@ -52,11 +52,15 @@ import {
 } from '../core/uiScale';
 import { newFromCreators, useViewerStore } from '../store/viewerStore';
 import {
+  ALL_MEDIA_TYPES,
+  MEDIA_TYPE_LABELS,
+  isVisualMediaPreset,
+} from '../core/postFilter';
+import {
   ALGORITHM_META,
   EXPERIENCE_PRESETS,
   SORT_META,
   type LayoutMode,
-  type MediaFilter,
   type NsfwMode,
   type RankingAlgorithm,
   type SortMode,
@@ -116,8 +120,9 @@ export function TopBar() {
     setAlgorithm,
     resetAlgorithmOrder,
     applyTopAllTimeStandard,
-    mediaFilter,
-    setMediaFilter,
+    mediaTypes,
+    toggleMediaType,
+    setMediaPreset,
     filterBarOpen,
     setFilterBarOpen,
     reverseOrder,
@@ -159,6 +164,7 @@ export function TopBar() {
     section === 'search' ||
     section === 'user' ||
     section === 'library' ||
+    section === 'history' ||
     section === 'creators' ||
     section === 'foryou';
   const isRefreshing =
@@ -213,6 +219,7 @@ export function TopBar() {
     }
     if (section === 'user' && activeUserPage) return `u/${activeUserPage}`;
     if (section === 'library') return 'Library';
+    if (section === 'history') return 'History';
     if (section === 'inbox') return 'Inbox';
     if (section === 'creators') return 'Creators';
     if (section === 'foryou') {
@@ -1069,27 +1076,70 @@ export function TopBar() {
 
                   {/* Media & Display Filters */}
                   <div className="pt-3 border-t space-y-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                        Media Filter
-                      </span>
-                      <div className="flex items-center gap-1">
-                        {(['all', 'media', 'video', 'comics'] as MediaFilter[]).map((mf) => (
-                          <button
-                            key={mf}
-                            type="button"
-                            onClick={() => setMediaFilter(mf)}
-                            className="px-2 py-1 text-[11px] font-medium rounded capitalize"
-                            style={{
-                              backgroundColor:
-                                mediaFilter === mf ? 'var(--accent)' : 'var(--bg-elevated)',
-                              color:
-                                mediaFilter === mf ? 'var(--accent-fg)' : 'var(--text-secondary)',
-                            }}
-                          >
-                            {mf}
-                          </button>
-                        ))}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                          Media Types
+                        </span>
+                        <span className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                          Mix any combination
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          aria-pressed={mediaTypes.length === 0}
+                          onClick={() => setMediaPreset('all')}
+                          className="px-2 py-1 text-[11px] font-medium rounded border inline-flex items-center gap-1"
+                          style={{
+                            borderColor: mediaTypes.length === 0 ? 'var(--accent)' : 'var(--border-subtle)',
+                            backgroundColor:
+                              mediaTypes.length === 0 ? 'var(--accent)' : 'var(--bg-elevated)',
+                            color:
+                              mediaTypes.length === 0 ? 'var(--accent-fg)' : 'var(--text-secondary)',
+                          }}
+                        >
+                          All
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={isVisualMediaPreset(mediaTypes)}
+                          onClick={() => setMediaPreset('media')}
+                          className="px-2 py-1 text-[11px] font-medium rounded border inline-flex items-center gap-1"
+                          style={{
+                            borderColor: isVisualMediaPreset(mediaTypes)
+                              ? 'var(--accent)'
+                              : 'var(--border-subtle)',
+                            backgroundColor: isVisualMediaPreset(mediaTypes)
+                              ? 'var(--accent)'
+                              : 'var(--bg-elevated)',
+                            color: isVisualMediaPreset(mediaTypes)
+                              ? 'var(--accent-fg)'
+                              : 'var(--text-secondary)',
+                          }}
+                        >
+                          All media
+                        </button>
+                        {ALL_MEDIA_TYPES.map((token) => {
+                          const active = mediaTypes.includes(token);
+                          return (
+                            <button
+                              key={token}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => toggleMediaType(token)}
+                              className="px-2 py-1 text-[11px] font-medium rounded border inline-flex items-center gap-1"
+                              style={{
+                                borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                                backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                                color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                              }}
+                            >
+                              {active && <Check className="w-2.5 h-2.5 shrink-0" />}
+                              <span>{token === 'text' ? 'Text' : MEDIA_TYPE_LABELS[token]}</span>
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
 

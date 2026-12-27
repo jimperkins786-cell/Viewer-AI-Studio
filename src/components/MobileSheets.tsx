@@ -17,10 +17,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ALL_MEDIA_TYPES,
+  MEDIA_TYPE_LABELS,
+  isVisualMediaPreset,
+} from '../core/postFilter';
+import {
   ALGORITHM_META,
   EXPERIENCE_PRESETS,
   SORT_META,
-  type MediaFilter,
   type NsfwMode,
   type RankingAlgorithm,
   type SortMode,
@@ -76,14 +80,17 @@ export function MobileSheets() {
     readPostIds,
     getRankedFeedPosts,
     sweepReadPostsInPlace,
-    mediaFilter,
-    setMediaFilter,
+    mediaTypes,
+    toggleMediaType,
+    setMediaPreset,
     settings,
     updateSettings,
     applyExperiencePreset,
     openRandomSubreddit,
     reverseOrder,
+    anchorClimbActive,
     toggleReverseOrder,
+    exitReverseScroll,
     incognitoMode,
     setIncognitoMode,
     togglePanic,
@@ -437,27 +444,70 @@ export function MobileSheets() {
           </div>
         </div>
 
-        {/* Media Filter + Random Subreddit */}
+        {/* Media Types (Combinable Multi-Select) + Random Subreddit */}
         <div className="space-y-3">
           <div>
-            <p className="text-xs font-semibold mb-2" style={{ color: 'var(--text-primary)' }}>
-              Media Filter
-            </p>
-            <div className="grid grid-cols-4 gap-1.5">
-              {(['all', 'media', 'video', 'comics'] as MediaFilter[]).map((mf) => (
-                <button
-                  key={mf}
-                  type="button"
-                  onClick={() => setMediaFilter(mf)}
-                  className="min-h-[34px] rounded-lg text-xs font-medium capitalize"
-                  style={{
-                    backgroundColor: mediaFilter === mf ? 'var(--accent)' : 'var(--bg-elevated)',
-                    color: mediaFilter === mf ? 'var(--accent-fg)' : 'var(--text-secondary)',
-                  }}
-                >
-                  {mf}
-                </button>
-              ))}
+            <div className="flex items-center justify-between mb-2">
+              <p className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Media Types
+              </p>
+              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Select multiple
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                aria-pressed={mediaTypes.length === 0}
+                onClick={() => setMediaPreset('all')}
+                className="min-h-[34px] px-3 rounded-lg border text-xs font-medium"
+                style={{
+                  borderColor: mediaTypes.length === 0 ? 'var(--accent)' : 'var(--border-subtle)',
+                  backgroundColor: mediaTypes.length === 0 ? 'var(--accent)' : 'var(--bg-elevated)',
+                  color: mediaTypes.length === 0 ? 'var(--accent-fg)' : 'var(--text-secondary)',
+                }}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                aria-pressed={isVisualMediaPreset(mediaTypes)}
+                onClick={() => setMediaPreset('media')}
+                className="min-h-[34px] px-3 rounded-lg border text-xs font-medium"
+                style={{
+                  borderColor: isVisualMediaPreset(mediaTypes)
+                    ? 'var(--accent)'
+                    : 'var(--border-subtle)',
+                  backgroundColor: isVisualMediaPreset(mediaTypes)
+                    ? 'var(--accent)'
+                    : 'var(--bg-elevated)',
+                  color: isVisualMediaPreset(mediaTypes)
+                    ? 'var(--accent-fg)'
+                    : 'var(--text-secondary)',
+                }}
+              >
+                All media
+              </button>
+              {ALL_MEDIA_TYPES.map((token) => {
+                const active = mediaTypes.includes(token);
+                return (
+                  <button
+                    key={token}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => toggleMediaType(token)}
+                    className="min-h-[34px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1"
+                    style={{
+                      borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                      backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                      color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {active && <Check className="w-3 h-3 shrink-0" />}
+                    <span>{token === 'text' ? 'Text' : MEDIA_TYPE_LABELS[token]}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -534,18 +584,23 @@ export function MobileSheets() {
                 <button
                   type="button"
                   onClick={() => {
-                    toggleReverseOrder();
+                    if (reverseOrder || anchorClimbActive) {
+                      exitReverseScroll();
+                    } else {
+                      toggleReverseOrder();
+                    }
                     close();
                   }}
+                  data-testid="mobile-reverse-scroll-btn"
                   className="min-h-[42px] rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold"
                   style={{
-                    backgroundColor: reverseOrder ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                    borderColor: reverseOrder ? 'var(--accent)' : 'var(--border-subtle)',
-                    color: reverseOrder ? 'var(--accent)' : 'var(--text-primary)',
+                    backgroundColor: reverseOrder || anchorClimbActive ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                    borderColor: reverseOrder || anchorClimbActive ? 'var(--accent)' : 'var(--border-subtle)',
+                    color: reverseOrder || anchorClimbActive ? 'var(--accent)' : 'var(--text-primary)',
                   }}
                 >
                   <ArrowUpDown className="w-3.5 h-3.5" />
-                  <span>{reverseOrder ? 'Reverse: On' : 'Reverse Scroll'}</span>
+                  <span>{reverseOrder || anchorClimbActive ? 'Exit Reverse (#1)' : 'Reverse Scroll'}</span>
                 </button>
               )}
 

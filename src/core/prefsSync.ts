@@ -46,6 +46,7 @@ export const DEVICE_SETTING_KEYS: ReadonlySet<string> = new Set<keyof ViewerSett
   'defaultVolume',
   'enableWakeLock',
   'autoFitDirection',
+  'autoFitMarginPx',
   'reelSideButtons',
   'enableSavedFeeds',
   'keepSaved',

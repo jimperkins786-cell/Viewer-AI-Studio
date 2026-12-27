@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
+  Check,
   Compass,
   FileText,
   Filter,
@@ -20,7 +21,14 @@ import { apiClient } from '../core/apiClient';
 import { useViewerStore, type SearchScope, type SearchSortOption } from '../store/viewerStore';
 import { normalizeSubKey } from '../core/ranking';
 import { parseScopedSearchInput } from '../core/searchHistory';
-import { matchesMediaFilter, matchesPostFilter } from '../core/postFilter';
+import {
+  ALL_MEDIA_TYPES,
+  MEDIA_TYPE_LABELS,
+  VISUAL_MEDIA_TYPES,
+  isVisualMediaPreset,
+  matchesMediaTypes,
+  matchesPostFilter,
+} from '../core/postFilter';
 import {
   hasActiveDirectoryFilter,
   matchesCommunityFilter,
@@ -33,9 +41,10 @@ import { useScrollAnchorRestore } from '../core/useScrollAnchorRestore';
 import { useReelContinues } from '../hooks/useReelContinues';
 import { useInfiniteAutoload } from '../hooks/useInfiniteAutoload';
 import { usePostFilter, usePublishFilterSource, useVideoFacts } from '../hooks/usePostFilter';
-import type { MediaFilter, RankedPost, SubredditAbout, TimeWindow, UserSearchResult } from '../core/types';
+import type { RankedPost, SubredditAbout, TimeWindow, UserSearchResult } from '../core/types';
 import { ExactWordsToggle } from './ExactWordsToggle';
 import { ActiveFilterLine } from './FilterPanel';
+import { FlairGroupedSections } from './FlairGroupedSections';
 import { PostCard } from './PostCard';
 import { CommentsDrawer } from './CommentsDrawer';
 import { QuickScrollScrubber } from './QuickScrollScrubber';
@@ -56,7 +65,9 @@ export function SearchResultsView() {
     loadMoreSearchCommunities,
     loadMoreSearchUsers,
     setSearchTab,
-    setSearchMediaFilter,
+    setSearchMediaTypes,
+    toggleSearchMediaType,
+    groupByFlair,
     closeSearchView,
     openSubreddit,
     openUserProfile,
@@ -197,9 +208,9 @@ export function SearchResultsView() {
         if (p.hidden) return false;
         if (sweptReadIds.has(p.id)) return false;
         if (hideNsfw && p.over18) return false;
-        return matchesMediaFilter(p, searchView.mediaFilter);
+        return matchesMediaTypes(p, searchView.mediaTypes, searchView.mediaFilter);
       });
-  }, [searchView.posts, searchView.mediaFilter, entities, hideNsfw, sweptReadIds]);
+  }, [searchView.posts, searchView.mediaTypes, searchView.mediaFilter, entities, hideNsfw, sweptReadIds]);
 
   const hydratedPosts: RankedPost[] = useMemo(() => {
     const list = filterActive
@@ -429,7 +440,7 @@ export function SearchResultsView() {
     settings.layoutMode === 'gallery'
       ? 'max-w-[1380px] mx-auto px-3 md:px-6 py-4 space-y-4'
       : settings.layoutMode === 'autofit'
-        ? 'max-w-[1800px] mx-auto px-0 md:px-5 py-2 md:py-4 space-y-4'
+        ? 'w-full mx-auto px-0 py-2 md:py-3 space-y-4'
         : isBroadsheet
         ? 'max-w-[1100px] mx-auto px-4 md:px-8 py-5 space-y-5'
         : isShowcase
@@ -889,23 +900,62 @@ export function SearchResultsView() {
           </div>
 
           {searchView.activeTab === 'posts' && (
-            <div className="flex items-center gap-1">
-              {(['all', 'media', 'video', 'comics'] as MediaFilter[]).map((mf) => (
-                <button
-                  key={mf}
-                  type="button"
-                  onClick={() => setSearchMediaFilter(mf)}
-                  className="px-2 py-1 rounded-md text-[11px] font-medium capitalize"
-                  style={{
-                    backgroundColor:
-                      searchView.mediaFilter === mf ? 'var(--accent-soft)' : 'transparent',
-                    color:
-                      searchView.mediaFilter === mf ? 'var(--accent)' : 'var(--text-muted)',
-                  }}
-                >
-                  {mf}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                aria-pressed={searchView.mediaTypes.length === 0}
+                onClick={() => setSearchMediaTypes([])}
+                className="px-2 py-1 rounded-md border text-[11px] font-medium"
+                style={{
+                  borderColor:
+                    searchView.mediaTypes.length === 0 ? 'var(--accent)' : 'var(--border-subtle)',
+                  backgroundColor:
+                    searchView.mediaTypes.length === 0 ? 'var(--accent-soft)' : 'transparent',
+                  color:
+                    searchView.mediaTypes.length === 0 ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                aria-pressed={isVisualMediaPreset(searchView.mediaTypes)}
+                onClick={() => setSearchMediaTypes([...VISUAL_MEDIA_TYPES])}
+                className="px-2 py-1 rounded-md border text-[11px] font-medium"
+                style={{
+                  borderColor: isVisualMediaPreset(searchView.mediaTypes)
+                    ? 'var(--accent)'
+                    : 'var(--border-subtle)',
+                  backgroundColor: isVisualMediaPreset(searchView.mediaTypes)
+                    ? 'var(--accent-soft)'
+                    : 'transparent',
+                  color: isVisualMediaPreset(searchView.mediaTypes)
+                    ? 'var(--accent)'
+                    : 'var(--text-muted)',
+                }}
+              >
+                All media
+              </button>
+              {ALL_MEDIA_TYPES.map((token) => {
+                const active = searchView.mediaTypes.includes(token);
+                return (
+                  <button
+                    key={token}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => toggleSearchMediaType(token)}
+                    className="px-2 py-1 rounded-md border text-[11px] font-medium inline-flex items-center gap-1"
+                    style={{
+                      borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                      backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
+                      color: active ? 'var(--accent)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {active && <Check className="w-2.5 h-2.5 shrink-0" />}
+                    <span>{token === 'text' ? 'Text' : MEDIA_TYPE_LABELS[token]}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -988,7 +1038,65 @@ export function SearchResultsView() {
           </div>
         ) : (
           <>
-            {settings.layoutMode === 'gallery' ? (
+            {groupByFlair ? (
+              <FlairGroupedSections
+                posts={shownPosts}
+                renderGroupPosts={(groupPosts) => (
+                  <div
+                    className={
+                      settings.layoutMode === 'gallery'
+                        ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5'
+                        : isBroadsheet
+                          ? 'grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-6'
+                          : isShowcase
+                            ? 'space-y-5'
+                            : settings.layoutMode === 'compact'
+                              ? 'rounded-xl border overflow-hidden'
+                              : 'space-y-4'
+                    }
+                    style={
+                      settings.layoutMode === 'compact'
+                        ? {
+                            borderColor: 'var(--border-subtle)',
+                            backgroundColor: 'var(--bg-surface)',
+                          }
+                        : undefined
+                    }
+                  >
+                    {groupPosts.map((post) => {
+                      const postIdx = Math.max(
+                        0,
+                        hydratedPosts.findIndex((p) => p.fullName === post.fullName),
+                      );
+                      return (
+                        <div key={post.fullName} data-feed-post-index={postIdx}>
+                          <PostCard
+                            post={post}
+                            layoutMode={
+                              settings.layoutMode === 'gallery'
+                                ? 'gallery'
+                                : isBroadsheet
+                                  ? 'broadsheet'
+                                  : isShowcase
+                                    ? 'showcase'
+                                    : settings.layoutMode === 'compact' || isSplitDesktop
+                                      ? 'compact'
+                                      : settings.layoutMode === 'autofit'
+                                        ? 'autofit'
+                                        : 'card'
+                            }
+                            isSelected={isSplitDesktop && activeCommentsPost?.fullName === post.fullName}
+                            onOpenReel={(slideIdx, vm) =>
+                              openReel(hydratedPosts, postIdx, `Search: ${searchView.query}`, slideIdx, vm)
+                            }
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              />
+            ) : settings.layoutMode === 'gallery' ? (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
                 {shownPosts.map((post, idx) => (
                   <div key={post.fullName} data-feed-post-index={idx}>

@@ -982,6 +982,11 @@ export function normalizeRedditPost(
     video: resolved.video,
     embed: resolved.embed,
     isComic: detectIsComic(subreddit, resolved.imageWidth, resolved.imageHeight, resolved.gallery),
+    crosspostParent:
+      (typeof rootParent?.name === 'string' && rootParent.name) ||
+      (typeof directParent?.name === 'string' && directParent.name) ||
+      (typeof rawData.crosspost_parent === 'string' && rawData.crosspost_parent) ||
+      undefined,
     crosspostParentSub: directParent?.subreddit,
     crosspostParentTitle: directParent?.title
       ? decodeHtmlEntities(String(directParent.title))

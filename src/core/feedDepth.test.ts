@@ -41,7 +41,7 @@ const rank = (posts: Record<string, RedditPost[]>, algorithm: RankingAlgorithm) 
 test('reading on where needed gives exactly the order of a fully loaded feed', () => {
   for (let seed = 1; seed <= 12; seed += 1) {
     const world = makeWorld(seed);
-    for (const algorithm of ['median', 'zscore', 'round-robin', 'random', 'raw'] as const) {
+    for (const algorithm of ['median', 'zscore', 'round-robin', 'raw'] as const) {
       const truth = rank(world, algorithm);
       const loaded: Record<string, RedditPost[]> = {};
       for (const s of Object.keys(world)) loaded[s] = world[s].slice(0, 25);

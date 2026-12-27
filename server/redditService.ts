@@ -95,10 +95,16 @@ class BoundedTtlCache<T> {
       this.map.delete(key);
       return null;
     }
+    // True LRU: promote accessed entry to most-recently-used position
+    this.map.delete(key);
+    this.map.set(key, entry);
     return entry.value;
   }
 
   set(key: string, value: T, ttlMs: number): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    }
     while (this.map.size >= this.maxEntries) {
       const oldest = this.map.keys().next().value;
       if (!oldest) break;
@@ -151,14 +157,15 @@ let appToken: { accessToken: string; expiresAt: number } | null = null;
 let appTokenInflight: Promise<string | null> | null = null;
 const DEVICE_ID = crypto.randomBytes(12).toString('hex');
 
-// Dynamic rate limit tracking
-const MAX_REQUESTS_PER_MINUTE = 300;
-let rateLimitRemaining = MAX_REQUESTS_PER_MINUTE;
+// Dynamic rate limit tracking (Reddit OAuth gives ~1000 requests per 10-min window)
+const MAX_REQUESTS_PER_MINUTE = 600;
+const DEFAULT_WINDOW_BUDGET = 600;
+let rateLimitRemaining = DEFAULT_WINDOW_BUDGET;
 let rateLimitResetAt = Date.now() + 60_000;
 const requestTimestamps: number[] = [];
 
 // Bounded TTL caches (patched in place on mutations so stale state never snaps back!)
-const postsCache = new BoundedTtlCache<CachedListing>(600);
+const postsCache = new BoundedTtlCache<CachedListing>(2500);
 const commentsCache = new BoundedTtlCache<{
   post?: RedditPost;
   comments: CommentNode[];
@@ -180,19 +187,25 @@ function recordRateLimit(headers?: Headers): void {
     requestTimestamps.shift();
   }
   if (!headers) return;
-  const rem = Number(headers.get('x-ratelimit-remaining'));
-  const reset = Number(headers.get('x-ratelimit-reset'));
-  if (!Number.isNaN(rem)) {
-    rateLimitRemaining = Math.max(0, Math.floor(rem));
+  const rawRem = headers.get('x-ratelimit-remaining');
+  const rawReset = headers.get('x-ratelimit-reset');
+  if (rawRem !== null && rawRem !== '') {
+    const rem = Number(rawRem);
+    if (!Number.isNaN(rem)) {
+      rateLimitRemaining = Math.max(0, Math.floor(rem));
+    }
   }
-  if (!Number.isNaN(reset) && reset > 0) {
-    rateLimitResetAt = now + reset * 1000;
+  if (rawReset !== null && rawReset !== '') {
+    const reset = Number(rawReset);
+    if (!Number.isNaN(reset) && reset > 0) {
+      rateLimitResetAt = now + reset * 1000;
+    }
   }
 }
 
 /**
- * Reddit allows about 1000 requests in each window and says how many are left in every answer.
- * The per-minute cap only guards against a runaway loop here using up the whole window at once.
+ * Reddit allows ~1000 requests per 10-minute window and reports the real remainder in headers.
+ * Keep a generous runaway-loop cap (600/min) without artificially choking normal multi-sub sweeps.
  */
 export function getRemainingRateBudget(): number {
   const now = Date.now();
@@ -200,11 +213,15 @@ export function getRemainingRateBudget(): number {
     requestTimestamps.shift();
   }
   if (now >= rateLimitResetAt) {
-    rateLimitRemaining = MAX_REQUESTS_PER_MINUTE;
+    rateLimitRemaining = DEFAULT_WINDOW_BUDGET;
     rateLimitResetAt = now + 60_000;
   }
   const localCap = Math.max(0, MAX_REQUESTS_PER_MINUTE - requestTimestamps.length);
   return Math.min(rateLimitRemaining, localCap);
+}
+
+export function getRateLimitResetAt(): number {
+  return rateLimitResetAt;
 }
 
 export function loadUserSession(): RedditUserSession | null {
@@ -863,10 +880,11 @@ export async function getAccountSync(
   }
 }
 
-function getListingTtlMs(sort: SortMode): number {
-  if (sort === 'new' || sort === 'rising') return 60_000;
-  if (sort === 'hot' || sort === 'best') return 2 * 60_000;
-  return 10 * 60_000;
+function getListingTtlMs(sort: SortMode, t?: TimeWindow): number {
+  if (sort === 'new' || sort === 'rising') return 3 * 60_000;
+  if (sort === 'hot' || sort === 'best') return 15 * 60_000;
+  if (sort === 'top' && (t === 'all' || t === 'year')) return 6 * 60 * 60_000;
+  return 30 * 60_000;
 }
 
 /**
@@ -884,10 +902,11 @@ export async function fetchNativeHomeFeed(params: {
   after: string | null;
   source: 'reddit-oauth' | 'reddit-app' | 'seed';
   rateLimitRemaining: number;
+  rateLimitResetAt: number;
 }> {
   const hasUser = Boolean(loadUserSession());
   const cacheKey = `home|${hasUser ? 'u' : 'a'}|${params.sort}|${params.t}|${params.after || 'p1'}|${params.limit}`;
-  const ttlMs = getListingTtlMs(params.sort);
+  const ttlMs = getListingTtlMs(params.sort, params.t);
 
   if (!params.refresh) {
     const cached = postsCache.get(cacheKey);
@@ -903,6 +922,7 @@ export async function fetchNativeHomeFeed(params: {
         after: cached.after,
         source: hasUser ? 'reddit-oauth' : 'reddit-app',
         rateLimitRemaining: getRemainingRateBudget(),
+        rateLimitResetAt: getRateLimitResetAt(),
       };
     }
   }
@@ -947,6 +967,7 @@ export async function fetchNativeHomeFeed(params: {
       after,
       source: authMode === 'oauth' ? 'reddit-oauth' : 'reddit-app',
       rateLimitRemaining: getRemainingRateBudget(),
+      rateLimitResetAt: getRateLimitResetAt(),
     };
   } catch {
     return {
@@ -954,6 +975,7 @@ export async function fetchNativeHomeFeed(params: {
       after: null,
       source: 'seed',
       rateLimitRemaining: getRemainingRateBudget(),
+      rateLimitResetAt: getRateLimitResetAt(),
     };
   }
 }
@@ -964,6 +986,7 @@ export const fetchMultiSubPosts = createListingFetcher({
   cache: postsCache,
   ttlMs: getListingTtlMs,
   budget: getRemainingRateBudget,
+  resetAt: getRateLimitResetAt,
   seedPosts: SEED_POSTS_BY_SUB,
   concurrency: 24,
 });

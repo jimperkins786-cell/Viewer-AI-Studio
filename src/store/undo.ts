@@ -7,14 +7,17 @@ import type { FeedPosition, ViewerStoreState } from './viewerStore';
 const PLACE_KEYS = ['section', 'activeFeedId', 'activeSubreddit', 'activeUserPage', 'libraryTab', 'activeFolderId'] as const;
 const ORDER_KEYS = ['sortMode', 'timeWindow', 'algorithm', 'reverseOrder'] as const;
 const FILTER_KEYS = [
-  'mediaFilter', 'minScore', 'hasSoundOnly', 'durationFilter', 'nsfwFilter', 'activeFlairFilters',
-  'inlineQuery', 'excludeWords', 'subFilter',
+  'mediaFilter', 'mediaTypes', 'minScore', 'hasSoundOnly', 'durationFilter', 'nsfwFilter',
+  'activeFlairFilters', 'excludedFlairFilters', 'groupByFlair', 'inlineQuery', 'excludeWords', 'subFilter',
 ] as const;
 /** Carried along with a view, but a change in these alone is not a step. */
 const EXTRA_KEYS = [
   'activeSubredditAbout', 'navStack', 'returnToSearch', 'windowAnchor', 'anchorClimbActive',
   'activeWorkspace', 'searchView', 'activeCommentsPost', 'sortBySubreddit', 'suggest',
 ] as const;
+
+/** Serializable subset persisted to sessionStorage so Undo/Redo survives page reloads. */
+const SERIALIZABLE_KEYS = [...PLACE_KEYS, ...ORDER_KEYS, ...FILTER_KEYS] as const;
 
 type Fields = Pick<
   ViewerStoreState,
@@ -25,15 +28,31 @@ type Fields = Pick<
 >;
 
 interface View {
-  fields: Fields;
+  fields: Partial<Fields>;
   layoutMode: LayoutMode;
   seedKey: string;
   seed: number | undefined;
   position: FeedPosition;
 }
 
-/** A change this long after the last tap or key press was not made by the user. */
-const USER_ACTION_MS = 6000;
+interface PersistedViewStep {
+  label: string;
+  mergeKey?: string;
+  at: number;
+  before: View;
+  after: View | null;
+}
+
+interface PersistedStacks {
+  past: PersistedViewStep[];
+  future: PersistedViewStep[];
+}
+
+const UNDO_STORAGE_KEY = 'viewer.undoStacks.v2';
+
+interface RuntimeUndoStep extends UndoStep {
+  serializable?: PersistedViewStep;
+}
 
 interface UndoDeps {
   store: StoreApi<ViewerStoreState>;
@@ -42,32 +61,79 @@ interface UndoDeps {
   persist: () => void;
 }
 
+function makeSerializableView(view: View): View {
+  const fields: Record<string, unknown> = {};
+  for (const key of SERIALIZABLE_KEYS) {
+    if (key in view.fields) {
+      fields[key] = (view.fields as Record<string, unknown>)[key];
+    }
+  }
+  return {
+    fields: fields as Partial<Fields>,
+    layoutMode: view.layoutMode,
+    seedKey: view.seedKey,
+    seed: view.seed,
+    position: {
+      scrollTop: view.position.scrollTop,
+      visibleCount: view.position.visibleCount,
+      lockedOrderIds: view.position.lockedOrderIds.slice(0, 120),
+      anchor: view.position.anchor,
+    },
+  };
+}
+
+function loadPersistedStacks(): PersistedStacks | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(UNDO_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedStacks;
+    if (!parsed || !Array.isArray(parsed.past) || !Array.isArray(parsed.future)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedStacks(stacks: UndoStacks): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const pick = (list: UndoStep[], cap: number): PersistedViewStep[] =>
+      list
+        .map((s) => (s as RuntimeUndoStep).serializable)
+        .filter((s): s is PersistedViewStep => Boolean(s))
+        .slice(-cap);
+    const payload: PersistedStacks = {
+      past: pick(stacks.past, 40),
+      future: pick(stacks.future, 20),
+    };
+    window.sessionStorage.setItem(UNDO_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore sessionStorage quota issues
+  }
+}
+
 export function installUndo({ store, capturePosition, scrollTo, persist }: UndoDeps) {
   let stacks: UndoStacks = { past: [], future: [] };
   let quiet = 0;
   let busy = false;
-  let lastInputAt = 0;
-
-  if (typeof window !== 'undefined') {
-    const mark = () => {
-      lastInputAt = Date.now();
-    };
-    for (const type of ['pointerdown', 'keydown', 'popstate']) {
-      window.addEventListener(type, mark, { capture: true, passive: true });
-    }
-  }
 
   const publish = () => {
     const undoLabel = stacks.past[stacks.past.length - 1]?.label ?? null;
     const redoLabel = stacks.future[stacks.future.length - 1]?.label ?? null;
     const st = store.getState();
-    if (st.undoLabel !== undoLabel || st.redoLabel !== redoLabel) store.setState({ undoLabel, redoLabel });
+    if (st.undoLabel !== undoLabel || st.redoLabel !== redoLabel) {
+      store.setState({ undoLabel, redoLabel });
+    }
+    savePersistedStacks(stacks);
   };
-  const record = (step: Omit<UndoStep, 'at'>) => {
+
+  const record = (step: Omit<RuntimeUndoStep, 'at'>) => {
     if (quiet > 0) return;
     stacks = pushStep(stacks, { ...step, at: Date.now() });
     publish();
   };
+
   /** Changes are made before the first await, so only that part has to go unrecorded. */
   const quietly = <T,>(run: () => T): T => {
     quiet += 1;
@@ -83,7 +149,7 @@ export function installUndo({ store, capturePosition, scrollTo, persist }: UndoD
     for (const key of [...PLACE_KEYS, ...ORDER_KEYS, ...FILTER_KEYS, ...EXTRA_KEYS]) fields[key] = st[key];
     const seedKey = seedKeyOf(st);
     return {
-      fields: fields as unknown as Fields,
+      fields: fields as Partial<Fields>,
       layoutMode: st.settings.layoutMode,
       seedKey,
       seed: st.algorithmSeeds[seedKey],
@@ -94,7 +160,7 @@ export function installUndo({ store, capturePosition, scrollTo, persist }: UndoD
   const restore = async (view: View) => {
     const st = store.getState();
     store.setState({
-      ...view.fields,
+      ...(view.fields as Partial<ViewerStoreState>),
       ...(view.seed ? { algorithmSeeds: { ...st.algorithmSeeds, [view.seedKey]: view.seed } } : {}),
       reelContext: null,
       reelActivePostId: null,
@@ -110,22 +176,58 @@ export function installUndo({ store, capturePosition, scrollTo, persist }: UndoD
     else scrollTo(view.position.scrollTop);
   };
 
-  // Moving around, sorting and filtering happen in many places, so they are noticed here instead
+  const makeViewStep = (entry: PersistedViewStep): RuntimeUndoStep => {
+    let after = entry.after;
+    const serializable: PersistedViewStep = {
+      label: entry.label,
+      mergeKey: entry.mergeKey,
+      at: entry.at,
+      before: makeSerializableView(entry.before),
+      after: entry.after ? makeSerializableView(entry.after) : null,
+    };
+    return {
+      label: entry.label,
+      mergeKey: entry.mergeKey,
+      at: entry.at,
+      serializable,
+      undo: () => {
+        after = capture(store.getState());
+        serializable.after = makeSerializableView(after);
+        return restore(entry.before);
+      },
+      redo: () => (after ? restore(after) : undefined),
+    };
+  };
+
+  // Hydrate persisted view undo/redo history from sessionStorage so page reloads never wipe it
+  const saved = loadPersistedStacks();
+  if (saved) {
+    stacks = {
+      past: saved.past.map(makeViewStep),
+      future: saved.future.map(makeViewStep),
+    };
+    const undoLabel = stacks.past[stacks.past.length - 1]?.label ?? null;
+    const redoLabel = stacks.future[stacks.future.length - 1]?.label ?? null;
+    if (undoLabel || redoLabel) {
+      store.setState({ undoLabel, redoLabel });
+    }
+  }
+
+  // Moving around, sorting and filtering happen in many places, so they are noticed here instead.
+  // No fragile timeout heuristic — background/sync/boot updates explicitly use `runWithoutUndo`.
   store.subscribe((next, prev) => {
-    if (quiet > 0 || Date.now() - lastInputAt > USER_ACTION_MS) return;
+    if (quiet > 0) return;
     const label = describeChange(prev, next);
     if (!label) return;
     const before = capture(prev);
-    let after: View | null = null;
-    record({
+    const step = makeViewStep({
       label: label.text,
       mergeKey: label.mergeKey,
-      undo: () => {
-        after = capture(store.getState());
-        return restore(before);
-      },
-      redo: () => (after ? restore(after) : undefined),
+      at: Date.now(),
+      before,
+      after: null,
     });
+    record(step);
   });
 
   /** Runs one of the store's actions and records how to reverse what it changed. */
@@ -243,8 +345,28 @@ export function installUndo({ store, capturePosition, scrollTo, persist }: UndoD
     if (before.sweptReadIds === after.sweptReadIds) return null;
     return {
       label: 'Hide read posts',
-      undo: () => store.setState({ sweptReadIds: before.sweptReadIds, readSweepSnapshot: null }),
-      redo: () => store.setState({ sweptReadIds: after.sweptReadIds }),
+      undo: () => {
+        store.setState({ sweptReadIds: before.sweptReadIds, readSweepSnapshot: null });
+        persist();
+      },
+      redo: () => {
+        store.setState({ sweptReadIds: after.sweptReadIds });
+        persist();
+      },
+    };
+  });
+  wrap('restoreSweptReadPosts', (before, after) => {
+    if (before.sweptReadIds.size === 0 || before.sweptReadIds === after.sweptReadIds) return null;
+    return {
+      label: 'Restore hidden read posts',
+      undo: () => {
+        store.setState({ sweptReadIds: before.sweptReadIds });
+        persist();
+      },
+      redo: () => {
+        store.setState({ sweptReadIds: new Set<string>(), readSweepSnapshot: null });
+        persist();
+      },
     };
   });
 
@@ -347,7 +469,7 @@ function seedKeyOf(st: ViewerStoreState): string {
 }
 
 const SECTION_NAMES: Partial<Record<ViewerStoreState['section'], string>> = {
-  foryou: 'For You', library: 'Library', inbox: 'Inbox', creators: 'Creators', stats: 'Stats', account: 'Account', settings: 'Settings',
+  foryou: 'For You', library: 'Library', history: 'History', inbox: 'Inbox', creators: 'Creators', stats: 'Stats', account: 'Account', settings: 'Settings',
 };
 
 function placeName(st: ViewerStoreState): string {
@@ -376,7 +498,7 @@ function describeChange(
   const newSuggestions =
     next.section === 'foryou' && prev.section === 'foryou' && prev.suggest.seed?.fullName !== next.suggest.seed?.fullName;
   if (visible.length > 0 || newSearch || newSuggestions) return { text: `Open ${placeName(next)}` };
-  if (next.section === 'feed' || next.section === 'library') {
+  if (next.section === 'feed' || next.section === 'library' || next.section === 'history') {
     const order = changed(ORDER_KEYS);
     if (order.length > 0) return { text: 'Change sorting' };
     if (!Object.is(prev.algorithmSeeds[seedKeyOf(prev)], next.algorithmSeeds[seedKeyOf(next)]) && prev.algorithmSeeds[seedKeyOf(prev)]) {

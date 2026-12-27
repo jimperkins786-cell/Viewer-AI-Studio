@@ -253,52 +253,146 @@ test('best sort, comments (Discussion First), and raw (Pure Score) modes rank as
 
 
 
-test('round-robin and random algorithms enforce strict round separation without early subreddit repeats and respect reset seeds', () => {
+test('round-robin enforces strict round separation and random samples across all ranks deterministically by seed', () => {
   const postsBySub: Record<string, RedditPost[]> = {};
   for (let s = 0; s < 40; s += 1) {
     const sub = `sub_${s}`;
-    postsBySub[sub] = [
-      makePost({ id: `${sub}_1`, subreddit: sub, score: 500 + s * 10 }),
-      makePost({ id: `${sub}_2`, subreddit: sub, score: 200 + s * 5 }),
-    ];
+    postsBySub[sub] = Array.from({ length: 10 }, (_, idx) =>
+      makePost({ id: `${sub}_${idx + 1}`, subreddit: sub, score: 1000 - idx * 80 + s * 5 }),
+    );
   }
 
-  for (const algorithm of ['round-robin', 'random'] as const) {
-    const runA = rankEqualizedPosts(postsBySub, {
-      sortMode: 'top',
-      algorithm,
-      weightsBySub: {},
-      seed: 101,
-    });
-    const runASameSeed = rankEqualizedPosts(postsBySub, {
-      sortMode: 'top',
-      algorithm,
-      weightsBySub: {},
-      seed: 101,
-    });
-    const runB = rankEqualizedPosts(postsBySub, {
-      sortMode: 'top',
-      algorithm,
-      weightsBySub: {},
-      seed: 202,
-    });
+  // Round-robin: first 40 posts cover all 40 subs with their #1 post before any #2 appears
+  const rrA = rankEqualizedPosts(postsBySub, {
+    sortMode: 'top',
+    algorithm: 'round-robin',
+    weightsBySub: {},
+    seed: 101,
+  });
+  const rrSame = rankEqualizedPosts(postsBySub, {
+    sortMode: 'top',
+    algorithm: 'round-robin',
+    weightsBySub: {},
+    seed: 101,
+  });
+  const rrB = rankEqualizedPosts(postsBySub, {
+    sortMode: 'top',
+    algorithm: 'round-robin',
+    weightsBySub: {},
+    seed: 202,
+  });
+  assert.deepEqual(rrA.map((p) => p.id), rrSame.map((p) => p.id));
+  assert.notDeepEqual(rrA.slice(0, 40).map((p) => p.id), rrB.slice(0, 40).map((p) => p.id));
+  assert.equal(new Set(rrA.slice(0, 40).map((p) => p.subreddit)).size, 40);
+  assert.ok(rrA.slice(0, 40).every((p) => p.intraSubRank === 1));
+  assert.ok(rrA.slice(40, 80).every((p) => p.intraSubRank === 2));
 
-    // Persisted seed reproduces exact order; fresh seed shuffles into a different order
-    assert.deepEqual(
-      runA.map((p) => p.id),
-      runASameSeed.map((p) => p.id),
-    );
-    assert.notDeepEqual(
-      runA.slice(0, 40).map((p) => p.id),
-      runB.slice(0, 40).map((p) => p.id),
-    );
+  // Random: deterministic for same seed, different on reset seed, covers all 40 subs in first 40,
+  // AND picks posts from various ranks (not just #1 like Take Turns!)
+  const rndA = rankEqualizedPosts(postsBySub, {
+    sortMode: 'top',
+    algorithm: 'random',
+    weightsBySub: {},
+    seed: 101,
+  });
+  const rndSame = rankEqualizedPosts(postsBySub, {
+    sortMode: 'top',
+    algorithm: 'random',
+    weightsBySub: {},
+    seed: 101,
+  });
+  const rndB = rankEqualizedPosts(postsBySub, {
+    sortMode: 'top',
+    algorithm: 'random',
+    weightsBySub: {},
+    seed: 202,
+  });
+  assert.deepEqual(rndA.map((p) => p.id), rndSame.map((p) => p.id));
+  assert.notDeepEqual(rndA.slice(0, 40).map((p) => p.id), rndB.slice(0, 40).map((p) => p.id));
+  assert.equal(new Set(rndA.slice(0, 40).map((p) => p.subreddit)).size, 40);
+  assert.ok(
+    rndA.slice(0, 40).some((p) => p.intraSubRank > 1),
+    'random should sample across full sub depth instead of mirroring Take Turns #1 picks',
+  );
+});
 
-    // First 40 posts must cover all 40 distinct subreddits before ANY subreddit repeats with its #2 post
-    const first40Subs = new Set(runA.slice(0, 40).map((p) => p.subreddit));
-    assert.equal(first40Subs.size, 40);
-    assert.ok(runA.slice(0, 40).every((p) => p.intraSubRank === 1));
-    assert.ok(runA.slice(40, 80).every((p) => p.intraSubRank === 2));
+test('500-sub power-law Top All-Time simulation: all 7 modes are genuinely distinct with high community diversity', () => {
+  const nowSec = 1_735_000_000;
+  const postsBySub: Record<string, RedditPost[]> = {};
+  for (let s = 0; s < 120; s += 1) {
+    const sub = `community_${s}`;
+    // Power-law community sizes from 15 to 120,000 median score
+    const base = Math.round(15 * Math.pow(1.078, s));
+    postsBySub[sub] = Array.from({ length: 25 }, (_, i) => {
+      const score = Math.max(5, Math.round((base * (i === 0 ? 4.5 + (s % 5) * 0.6 : 1.5)) / Math.pow(i + 1, 0.55)));
+      const ageYears = ((s * 7 + i * 3) % 60) / 10; // 0 to 6 years old
+      const chatty = s % 9 === 0 && i === 1 ? Math.round(score * 1.4) + 80 : Math.round(score * 0.04) + 5;
+      return makePost({
+        id: `c${s}_p${i}`,
+        subreddit: sub,
+        score,
+        numComments: chatty,
+        upvoteRatio: s % 7 === 0 ? 0.99 : 0.88 + (i % 5) * 0.015,
+        createdUtc: Math.round(nowSec - ageYears * 365.25 * 86400),
+      });
+    });
   }
+
+  const modes = ['median', 'zscore', 'velocity', 'comments', 'round-robin', 'random', 'raw'] as const;
+  const top30ByMode: Record<string, string[]> = {};
+  for (const algorithm of modes) {
+    const ranked = rankEqualizedPosts(postsBySub, {
+      sortMode: 'top',
+      timeWindow: 'all',
+      algorithm,
+      weightsBySub: {},
+      nowSec,
+      seed: 42,
+      softSpacing: true,
+    });
+    const top30 = ranked.slice(0, 30);
+    top30ByMode[algorithm] = top30.map((p) => p.id);
+    if (algorithm !== 'raw') {
+      const uniqueSubs = new Set(top30.map((p) => p.subreddit)).size;
+      assert.ok(uniqueSubs >= 18, `expected high diversity for ${algorithm}, got ${uniqueSubs} distinct subs in top 30`);
+    }
+  }
+
+  // Verify every pair of modes has meaningfully distinct top-30 results (< 75% overlap)
+  for (let i = 0; i < modes.length; i += 1) {
+    for (let j = i + 1; j < modes.length; j += 1) {
+      const a = new Set(top30ByMode[modes[i]]);
+      const overlap = top30ByMode[modes[j]].filter((id) => a.has(id)).length;
+      assert.ok(
+        overlap < 22,
+        `modes ${modes[i]} and ${modes[j]} overlap too heavily (${overlap}/30)`,
+      );
+    }
+  }
+});
+
+test('crosspost parent deduplication keeps the higher-ranked post and removes duplicate crossposts', () => {
+  const ranked = rankEqualizedPosts(
+    {
+      a: [
+        makePost({ id: 'orig', subreddit: 'a', score: 800 }),
+        makePost({ id: 'base_a', subreddit: 'a', score: 100 }),
+      ],
+      b: [
+        makePost({
+          id: 'xpost',
+          subreddit: 'b',
+          score: 300,
+          url: 'https://different.host/x.jpg',
+          crosspostParent: 't3_orig',
+        }),
+        makePost({ id: 'base_b', subreddit: 'b', score: 100 }),
+      ],
+    },
+    { sortMode: 'top', algorithm: 'median', weightsBySub: {} },
+  );
+  assert.equal(ranked.some((p) => p.id === 'orig'), true);
+  assert.equal(ranked.some((p) => p.id === 'xpost'), false);
 });
 
 test('reading a sub further does not change how its posts compare with other subs', () => {
