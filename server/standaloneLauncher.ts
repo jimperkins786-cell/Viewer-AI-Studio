@@ -11,7 +11,7 @@ export interface EmbeddedAsset {
   gzBase64: string;
 }
 
-export const STANDALONE_APP_VERSION = '1.5.0';
+export const STANDALONE_APP_VERSION = '1.6.0';
 
 const DEFAULT_PORT = Number(process.env['PORT'] || 3000);
 const MAX_PORT = DEFAULT_PORT + 20;
