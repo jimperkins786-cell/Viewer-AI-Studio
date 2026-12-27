@@ -22,3 +22,7 @@ android/local.properties
 !release/Viewer-Android.apk
 *.zip
 public/assets/aistudio/
+
+# Saved posts and pasted images are personal; the app does not need them to build
+/kept/
+android/app/src/main/assets/public/assets/aistudio/
