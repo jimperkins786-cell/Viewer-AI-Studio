@@ -125,7 +125,7 @@ export function installUndo({ store, capturePosition, scrollTo, persist }: UndoD
     if (st.undoLabel !== undoLabel || st.redoLabel !== redoLabel) {
       store.setState({ undoLabel, redoLabel });
     }
-    savePersistedStacks(stacks);
+    if (!st.incognitoMode) savePersistedStacks(stacks);
   };
 
   const record = (step: Omit<RuntimeUndoStep, 'at'>) => {

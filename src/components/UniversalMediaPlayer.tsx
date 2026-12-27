@@ -42,6 +42,7 @@ import {
 } from '../core/mediaHealth';
 import { ScrubPreviewEngine, getScrubPreviewCandidates } from '../core/scrubPreview';
 import { useViewerStore } from '../store/viewerStore';
+import { consumePendingVideoTime } from '../core/tabClone';
 import { type StageFit } from '../core/stageFit';
 import { videoCoordinator } from '../core/videoCoordinator';
 import { claimWatch, isPresentNow, isVideoAdvancing } from '../core/activityClock';
@@ -128,6 +129,7 @@ export function UniversalMediaPlayer({
     settings,
     reelContext,
     globalVideoMuted,
+    duplicatedTabMuted,
     setGlobalVideoMuted,
     updateSettings,
     recordVideoWatchSec,
@@ -171,7 +173,7 @@ export function UniversalMediaPlayer({
   const [audioFailed, setAudioFailed] = useState(false);
 
   const computeInitialMuted = (): boolean => {
-    if (video.isGif) return true;
+    if (video.isGif || duplicatedTabMuted) return true;
     if (settings.alwaysPlayWithSound) {
       return settings.stickyAudioPreference ? globalVideoMuted : false;
     }
@@ -206,7 +208,7 @@ export function UniversalMediaPlayer({
   const [userPaused, setUserPaused] = useState(false);
   const loggedPlayViewRef = useRef<string | null>(null);
   const userManuallyMutedRef = useRef<boolean>(false);
-  const resumeTimeAfterQualityRef = useRef<number | null>(null);
+  const resumeTimeAfterQualityRef = useRef<number | null>(consumePendingVideoTime(post?.id));
   const loopBlobOwnerRef = useRef<string | null>(null);
 
   const effectiveSourceUrl = sanitizeExternalUrl(sourceUrl || video.sourceUrl || video.mp4Url || video.hlsUrl);
@@ -470,6 +472,7 @@ export function UniversalMediaPlayer({
       if (
         !settings.alwaysPlayWithSound ||
         video.isGif ||
+        duplicatedTabMuted ||
         userManuallyMutedRef.current ||
         (settings.stickyAudioPreference && globalVideoMuted)
       ) {
@@ -499,6 +502,7 @@ export function UniversalMediaPlayer({
     settings.alwaysPlayWithSound,
     settings.stickyAudioPreference,
     globalVideoMuted,
+    duplicatedTabMuted,
     video.isGif,
     isActiveWinner,
     isFullscreen,
@@ -1622,6 +1626,7 @@ export function UniversalMediaPlayer({
     <video
       key={`${retryCount}${plainLoad ? 'p' : ''}`}
       ref={videoRef}
+      data-video-post-id={post?.id}
       crossOrigin={askToListen && !useHls && listenable(resolvedMp4) ? 'anonymous' : undefined}
       src={effectiveVideoSrc}
       poster={effectivePosterUrl}

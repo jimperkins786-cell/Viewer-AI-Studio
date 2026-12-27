@@ -4,6 +4,18 @@ import { lacksVideoFacts, saveVideoFacts } from '../core/videoFacts';
 import { createSuggestions, EMPTY_SUGGEST, type SuggestState, type SuggestTrailEntry } from './suggestions';
 import type { SavedSuggestMix, SuggestOptions, SuggestPresetId, TagRuleState } from '../core/similarityEngine';
 import { feedPath, parseAppPath, postPath, sectionPath, subPath, userPath, type AppPlace } from '../core/appLinks';
+import {
+  captureLiveVideoTimes,
+  createTabId,
+  detectDuplicateBoot,
+  getCurrentReelView,
+  getNavigationType,
+  pickHandoverEntities,
+  seedPendingVideoTimes,
+  writeTabSnapshot,
+  type TabHandoverPayload,
+  type TabSnapshot,
+} from '../core/tabClone';
 import { create } from 'zustand';
 import {
   apiClient,
@@ -1129,11 +1141,366 @@ const tabChannel =
     ? new BroadcastChannel('viewer-tabs')
     : null;
 
-function answerOtherTabs(): void {
-  tabChannel?.addEventListener('message', (e: MessageEvent<{ want?: string }>) => {
-    const post = e.data.want ? useViewerStore.getState().entities[`t3_${e.data.want}`] : undefined;
-    if (post) tabChannel.postMessage({ post });
+const CURRENT_TAB_ID = createTabId();
+let tabSyncInstalled = false;
+let tabSnapshotTimer: number | null = null;
+let tabAnswerInstalled = false;
+
+function buildTabSnapshot(st: ViewerStoreState): TabSnapshot {
+  const pos = captureFeedPosition(st);
+  const seedKey = `${st.activeSubreddit ? `r/${st.activeSubreddit}` : st.activeFeedId}:${st.algorithm}`;
+  const reelView = getCurrentReelView();
+  const videoTimes = captureLiveVideoTimes(typeof document !== 'undefined' ? document : null);
+  return {
+    v: 1,
+    tabId: CURRENT_TAB_ID,
+    pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
+    savedAt: Date.now(),
+    section: st.section,
+    activeFeedId: st.activeFeedId,
+    activeSubreddit: st.activeSubreddit,
+    activeUserPage: st.activeUserPage,
+    libraryTab: st.libraryTab,
+    activeFolderId: st.activeFolderId,
+    activeWorkspace: st.activeWorkspace,
+    sortMode: st.sortMode,
+    timeWindow: st.timeWindow,
+    algorithm: st.algorithm,
+    reverseOrder: st.reverseOrder,
+    mediaFilter: st.mediaFilter,
+    mediaTypes: st.mediaTypes,
+    minScore: st.minScore,
+    hasSoundOnly: st.hasSoundOnly,
+    durationFilter: st.durationFilter,
+    nsfwFilter: st.nsfwFilter,
+    activeFlairFilters: st.activeFlairFilters,
+    excludedFlairFilters: st.excludedFlairFilters,
+    groupByFlair: st.groupByFlair,
+    inlineQuery: st.inlineQuery,
+    excludeWords: st.excludeWords,
+    subFilter: st.subFilter,
+    algorithmSeedKey: seedKey,
+    algorithmSeed: st.algorithmSeeds[seedKey],
+    scrollTop: pos.scrollTop,
+    visibleCount: pos.visibleCount,
+    lockedOrderIds: pos.lockedOrderIds.slice(0, 200),
+    anchor: pos.anchor,
+    commentsPostId: st.activeCommentsPost?.id || null,
+    commentsPostPermalink: st.activeCommentsPost?.permalink || null,
+    commentsFullscreen: st.activeCommentsFullscreen,
+    commentFocus: st.activeCommentFocus,
+    reelActivePostId: st.reelActivePostId,
+    reelSlideIndex: st.reelContext ? reelView.slideIndex : undefined,
+    reelViewMode: st.reelContext ? reelView.viewMode || st.reelContext.initialViewMode : undefined,
+    videoTimes: Object.keys(videoTimes).length > 0 ? videoTimes : undefined,
+    searchQuery: st.section === 'search' ? st.searchView.query : undefined,
+    searchScope: st.section === 'search' ? st.searchView.scope : undefined,
+    searchTargetSub: st.section === 'search' ? st.searchView.targetSub : undefined,
+    searchSort: st.section === 'search' ? st.searchView.sort : undefined,
+    searchTimeWindow: st.section === 'search' ? st.searchView.timeWindow : undefined,
+    searchActiveTab: st.section === 'search' ? st.searchView.activeTab : undefined,
+    suggestSeedPermalink: st.section === 'foryou' ? st.suggest.seed?.permalink || null : null,
+    suggestMixId: st.section === 'foryou' ? st.suggest.activeMixId || null : null,
+  };
+}
+
+function buildTabHandover(st: ViewerStoreState): TabHandoverPayload {
+  const snapshot = buildTabSnapshot(st);
+  const refs = new Set<string>();
+  for (const list of Object.values(st.postsBySub)) {
+    for (const id of list) refs.add(id);
+  }
+  for (const id of Object.keys(st.nativeOrder)) refs.add(id);
+  for (const id of st.filterSupplementIds) refs.add(id);
+  for (const id of st.lockedOrderIds) refs.add(id);
+  const extra: Array<RedditPost | null | undefined> = [
+    st.activeCommentsPost,
+    ...(st.reelContext?.posts || []),
+    ...(st.searchView.posts || []),
+    ...(st.suggest.seeds || []),
+    ...(st.suggest.posts || []),
+  ];
+  const entities = pickHandoverEntities(st.entities, refs, extra, 2000);
+
+  let reelContext = st.reelContext;
+  if (reelContext) {
+    const reelView = getCurrentReelView();
+    const activeIdx = st.reelActivePostId
+      ? reelContext.posts.findIndex((p) => p.id === st.reelActivePostId)
+      : -1;
+    reelContext = {
+      ...reelContext,
+      initialIndex: activeIdx >= 0 ? activeIdx : reelContext.initialIndex,
+      initialSlideIndex: reelView.slideIndex,
+      initialViewMode: reelView.viewMode || reelContext.initialViewMode,
+      openedAt: Date.now(),
+    };
+  }
+
+  return {
+    snapshot,
+    entities,
+    postsBySub: st.postsBySub,
+    cursorsBySub: st.cursorsBySub,
+    exhaustedSubs: Array.from(st.exhaustedSubs),
+    errorsBySub: st.errorsBySub,
+    pendingSubs: st.pendingSubs,
+    nativeOrder: st.nativeOrder,
+    homeAfterCursor: st.homeAfterCursor,
+    feedSessions: st.feedSessions,
+    algorithmSeeds: st.algorithmSeeds,
+    filterSupplementIds: st.filterSupplementIds,
+    filterSupplementAfter: st.filterSupplementAfter,
+    filterSupplementKey: st.filterSupplementKey,
+    activeSubredditAbout: st.activeSubredditAbout,
+    searchView: st.section === 'search' ? st.searchView : undefined,
+    suggest: st.section === 'foryou' ? st.suggest : undefined,
+    activeCommentsPost: st.activeCommentsPost,
+    activeCommentsFullscreen: st.activeCommentsFullscreen,
+    activeCommentFocus: st.activeCommentFocus,
+    reelContext,
+    reelActivePostId: st.reelActivePostId,
+    videoTimes: snapshot.videoTimes,
+  };
+}
+
+function saveCurrentTabSnapshot(): void {
+  if (typeof window === 'undefined' || isNativeCapacitor()) return;
+  const st = useViewerStore.getState();
+  if (st.incognitoMode || st.pinLocked) return;
+  writeTabSnapshot(window.sessionStorage, buildTabSnapshot(st), st.incognitoMode);
+}
+
+function scheduleTabSnapshot(): void {
+  if (typeof window === 'undefined' || isNativeCapacitor()) return;
+  if (useViewerStore.getState().incognitoMode) return;
+  if (tabSnapshotTimer !== null) return;
+  tabSnapshotTimer = window.setTimeout(() => {
+    tabSnapshotTimer = null;
+    saveCurrentTabSnapshot();
+  }, 250);
+}
+
+function installTabSnapshotLifecycle(): void {
+  if (tabSyncInstalled || typeof window === 'undefined' || isNativeCapacitor()) return;
+  tabSyncInstalled = true;
+  useViewerStore.subscribe(() => scheduleTabSnapshot());
+  const onScroll = () => scheduleTabSnapshot();
+  window.addEventListener('pagehide', saveCurrentTabSnapshot);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') saveCurrentTabSnapshot();
   });
+  window.setTimeout(() => {
+    document.getElementById('viewer-main-scroll')?.addEventListener('scroll', onScroll, { passive: true });
+  }, 500);
+  saveCurrentTabSnapshot();
+}
+
+function answerOtherTabs(): void {
+  if (tabAnswerInstalled || !tabChannel) return;
+  tabAnswerInstalled = true;
+  tabChannel.addEventListener(
+    'message',
+    (e: MessageEvent<{ want?: string; type?: string; targetTabId?: string; reqId?: string }>) => {
+      const data = e.data;
+      if (!data) return;
+      if (data.want) {
+        const post = useViewerStore.getState().entities[`t3_${data.want}`];
+        if (post) tabChannel.postMessage({ post });
+        return;
+      }
+      if (data.type === 'tab-clone-req' && data.targetTabId === CURRENT_TAB_ID && data.reqId) {
+        const st = useViewerStore.getState();
+        // Never leak state from a PIN-locked tab
+        if (st.pinLocked) return;
+        try {
+          tabChannel.postMessage({
+            type: 'tab-clone-res',
+            reqId: data.reqId,
+            payload: buildTabHandover(st),
+          });
+        } catch {
+          // Structured clone failure falls back cleanly on the requesting tab
+        }
+      }
+    },
+  );
+}
+
+function requestTabHandover(targetTabId: string, timeoutMs = 450): Promise<TabHandoverPayload | null> {
+  return new Promise((resolve) => {
+    if (!tabChannel || !targetTabId || targetTabId === CURRENT_TAB_ID) {
+      resolve(null);
+      return;
+    }
+    const reqId = `${CURRENT_TAB_ID}:${Date.now()}`;
+    const onMessage = (e: MessageEvent<{ type?: string; reqId?: string; payload?: TabHandoverPayload }>) => {
+      if (e.data?.type === 'tab-clone-res' && e.data.reqId === reqId && e.data.payload) {
+        cleanup();
+        resolve(e.data.payload);
+      }
+    };
+    const cleanup = () => {
+      tabChannel.removeEventListener('message', onMessage);
+      window.clearTimeout(timer);
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
+      resolve(null);
+    }, timeoutMs);
+    tabChannel.addEventListener('message', onMessage);
+    tabChannel.postMessage({ type: 'tab-clone-req', targetTabId, reqId });
+  });
+}
+
+function restoreMainScroll(top: number): void {
+  if (typeof document === 'undefined' || top <= 0) return;
+  let attempts = 0;
+  const apply = () => {
+    const el = document.getElementById('viewer-main-scroll');
+    if (el) el.scrollTop = top;
+    attempts += 1;
+    if (attempts < 4) window.setTimeout(apply, 120);
+  };
+  window.requestAnimationFrame(apply);
+}
+
+async function restoreDuplicatedTab(
+  sourceTabId: string,
+  fallbackSnapshot: TabSnapshot,
+): Promise<boolean> {
+  const { getState, setState } = useViewerStore;
+  if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('private') === '1') {
+    setState({ incognitoMode: true });
+  }
+  const handover = await requestTabHandover(sourceTabId, 450);
+  const snap = handover?.snapshot || fallbackSnapshot;
+  const st = getState();
+
+  seedPendingVideoTimes(handover?.videoTimes || snap.videoTimes);
+
+  const commonView: Partial<ViewerStoreState> = {
+    section: snap.section,
+    activeFeedId: snap.activeFeedId,
+    activeSubreddit: snap.activeSubreddit,
+    activeUserPage: snap.activeUserPage,
+    libraryTab: snap.libraryTab,
+    activeFolderId: snap.activeFolderId,
+    activeWorkspace: snap.activeWorkspace,
+    sortMode: snap.sortMode,
+    timeWindow: snap.timeWindow,
+    algorithm: snap.algorithm,
+    reverseOrder: snap.reverseOrder,
+    mediaFilter: snap.mediaFilter,
+    mediaTypes: snap.mediaTypes,
+    minScore: snap.minScore,
+    hasSoundOnly: snap.hasSoundOnly,
+    durationFilter: snap.durationFilter,
+    nsfwFilter: snap.nsfwFilter,
+    activeFlairFilters: snap.activeFlairFilters,
+    excludedFlairFilters: snap.excludedFlairFilters,
+    groupByFlair: snap.groupByFlair,
+    inlineQuery: snap.inlineQuery,
+    excludeWords: snap.excludeWords,
+    subFilter: snap.subFilter,
+    visibleCount: snap.visibleCount || INITIAL_VISIBLE_COUNT,
+    lockedOrderIds: snap.lockedOrderIds || [],
+    pendingScrollAnchor: snap.anchor || null,
+    // Keep duplicated tab muted until the user explicitly unmutes it
+    duplicatedTabMuted: true,
+    globalVideoMuted: true,
+    navStack: [],
+  };
+
+  if (handover) {
+    st.runWithoutUndo(() => {
+      setState({
+        ...commonView,
+        entities: { ...st.entities, ...handover.entities },
+        postsBySub: handover.postsBySub,
+        cursorsBySub: handover.cursorsBySub,
+        exhaustedSubs: new Set(handover.exhaustedSubs || []),
+        errorsBySub: handover.errorsBySub,
+        pendingSubs: handover.pendingSubs,
+        nativeOrder: handover.nativeOrder,
+        homeAfterCursor: handover.homeAfterCursor,
+        feedSessions: handover.feedSessions,
+        algorithmSeeds: { ...st.algorithmSeeds, ...handover.algorithmSeeds },
+        filterSupplementIds: handover.filterSupplementIds,
+        filterSupplementAfter: handover.filterSupplementAfter,
+        filterSupplementKey: handover.filterSupplementKey,
+        activeSubredditAbout: handover.activeSubredditAbout,
+        ...(handover.searchView ? { searchView: handover.searchView as SearchViewState } : {}),
+        ...(handover.suggest ? { suggest: handover.suggest as SuggestState } : {}),
+        activeCommentsPost: handover.activeCommentsPost || null,
+        activeCommentsFullscreen: Boolean(handover.activeCommentsFullscreen),
+        activeCommentFocus: handover.activeCommentFocus || null,
+        reelContext: (handover.reelContext as ReelContext | null) || null,
+        reelActivePostId: handover.reelActivePostId || null,
+        loadingFeed: false,
+      });
+    });
+    if (snap.section !== 'feed' || !snap.anchor) {
+      restoreMainScroll(snap.scrollTop);
+    }
+    return true;
+  }
+
+  // Fallback when original tab is gone: restore view, sort, filters, seed & scroll, then load normally
+  st.runWithoutUndo(() => {
+    setState({
+      ...commonView,
+      ...(snap.algorithmSeedKey && snap.algorithmSeed
+        ? { algorithmSeeds: { ...st.algorithmSeeds, [snap.algorithmSeedKey]: snap.algorithmSeed } }
+        : {}),
+    });
+  });
+
+  if (snap.section === 'feed') {
+    await getState().loadActiveFeed(false, {
+      scrollTop: snap.scrollTop,
+      visibleCount: snap.visibleCount || INITIAL_VISIBLE_COUNT,
+      lockedOrderIds: snap.lockedOrderIds || [],
+      anchor: snap.anchor || null,
+    });
+  } else if (snap.section === 'search' && snap.searchQuery) {
+    await getState().executeFullSearch({
+      query: snap.searchQuery,
+      scope: snap.searchScope || 'reddit',
+      targetSub: snap.searchTargetSub || '',
+      sort: (snap.searchSort as SearchSortOption) || 'relevance',
+      timeWindow: snap.searchTimeWindow || 'all',
+    });
+    restoreMainScroll(snap.scrollTop);
+  } else if (snap.section === 'user' && snap.activeUserPage) {
+    getState().expandUserProfileToPage(snap.activeUserPage);
+    restoreMainScroll(snap.scrollTop);
+  } else if (snap.section === 'foryou' && snap.suggestMixId) {
+    getState().openSavedMix(snap.suggestMixId);
+    restoreMainScroll(snap.scrollTop);
+  } else if (snap.section === 'foryou' && snap.suggestSeedPermalink) {
+    const found = await apiClient
+      .fetchPostByPermalink(snap.suggestSeedPermalink)
+      .then((r) => r.post)
+      .catch(() => null);
+    if (found) getState().openSuggestions(found);
+    restoreMainScroll(snap.scrollTop);
+  } else {
+    restoreMainScroll(snap.scrollTop);
+  }
+
+  if (snap.commentsPostPermalink) {
+    const found = await apiClient
+      .fetchPostByPermalink(snap.commentsPostPermalink)
+      .then((r) => r.post)
+      .catch(() => null);
+    if (found) {
+      getState().openComments(found, snap.commentFocus || undefined);
+      if (snap.commentsFullscreen) setState({ activeCommentsFullscreen: true });
+    }
+  }
+
+  return true;
 }
 
 function askOtherTabs(id: string): Promise<RedditPost> {
@@ -1470,6 +1837,7 @@ export interface ViewerStoreState {
   activeWorkspace: WorkspaceId;
   workspaceFeedIds: Record<WorkspaceId, string>;
   globalVideoMuted: boolean;
+  duplicatedTabMuted: boolean;
 
   // Normalized entities (single source of truth keyed by t3_<id>)
   entities: Record<string, RedditPost>;
@@ -2762,6 +3130,7 @@ const store = create<ViewerStoreState>((set, get) => ({
     'after-hours': 'global-all',
   },
   globalVideoMuted: initialSettings.alwaysPlayWithSound ? false : initialSettings.defaultMuted,
+  duplicatedTabMuted: false,
 
   entities: {},
   postsBySub: {},
@@ -3017,9 +3386,25 @@ const store = create<ViewerStoreState>((set, get) => ({
       get().hydrateAccount(updated);
     });
 
-    // Non-blocking boot: start loading the feed immediately while prefs, stats, and account sync run in parallel!
+    // Non-blocking boot: detect tab duplication first so a duplicated tab keeps exact order, scroll, and open viewer.
+    const dupBoot =
+      !isNativeCapacitor() && typeof window !== 'undefined'
+        ? detectDuplicateBoot({
+            storage: window.sessionStorage,
+            pathname: window.location.pathname,
+            navType: getNavigationType(),
+          })
+        : null;
     const place = isNativeCapacitor() ? null : parseAppPath(window.location.pathname);
-    const feedPromise = place ? openAppPlace(place) : get().loadActiveFeed(false);
+    let restoredFromDuplicate = false;
+    const feedPromise = dupBoot
+      ? restoreDuplicatedTab(dupBoot.sourceTabId, dupBoot.snapshot).then((ok) => {
+          restoredFromDuplicate = ok;
+          installTabSnapshotLifecycle();
+        })
+      : (place ? openAppPlace(place) : get().loadActiveFeed(false)).finally(() => {
+          installTabSnapshotLifecycle();
+        });
     const accountPromise = get()
       .syncAccount(false)
       .then(() => {
@@ -3028,7 +3413,9 @@ const store = create<ViewerStoreState>((set, get) => ({
           st.account.connected &&
           st.account.subscribedSubs.length > 0 &&
           st.activeFeedId === STARTER_FEEDS[0].id &&
-          !place
+          !place &&
+          !dupBoot &&
+          !restoredFromDuplicate
         ) {
           get().runWithoutUndo(() => set({ activeFeedId: 'reddit-home' }));
           void get().loadActiveFeed(false);
@@ -4372,7 +4759,11 @@ const store = create<ViewerStoreState>((set, get) => ({
     await get().loadActiveFeed(false);
   },
 
-  setGlobalVideoMuted: (muted) => set({ globalVideoMuted: muted }),
+  setGlobalVideoMuted: (muted) =>
+    set((state) => ({
+      globalVideoMuted: muted,
+      duplicatedTabMuted: muted ? state.duplicatedTabMuted : false,
+    })),
 
   pumpFilteredPosts: async (opts) => {
     const st = get();

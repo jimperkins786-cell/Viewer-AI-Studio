@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { useViewerStore } from '../store/viewerStore';
+import { clearCurrentReelView, setCurrentReelView } from '../core/tabClone';
 import { sharePostLink } from '../core/uiScale';
 import { downloadFile } from '../core/downloadMedia';
 import { useKept } from '../store/kept';
@@ -366,6 +367,14 @@ export function FullscreenReel() {
       recordPostView(post);
     }
   }, [post?.id, setReelActivePostId, markPostRead, recordPostView]);
+
+  useEffect(() => {
+    if (!reelContext) {
+      clearCurrentReelView();
+      return;
+    }
+    setCurrentReelView(slideIdx, viewMode);
+  }, [reelContext, slideIdx, viewMode]);
 
   useEffect(() => {
     if (!reelContext || !settings.enableWakeLock) return;
