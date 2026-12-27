@@ -280,6 +280,77 @@ test('One-handed wheel zoom and middle-hold wheel zoom resolve 5% steps and caro
     canSlideHorizontally: true,
   });
   assert.deepEqual(slideNext, { kind: 'slide', dir: 'next' });
+
+  // One-handed mode stays consistent even when zoomed in (both axes overflowing) or when HUD toggles!
+  const fwZoomedSideZoom = resolveViewportWheelAction({
+    deltaX: -120,
+    deltaY: 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    scrollable: true,
+    scrollAxis: 'y',
+    canScrollX: true,
+    canScrollY: true,
+    scale: 1.5,
+    oneHandedWheelZoom: true,
+  });
+  assert.equal(fwZoomedSideZoom.kind, 'zoom');
+  assert.equal(fwZoomedSideZoom.stepDelta, 0.05);
+
+  // Shift + main wheel in one-handed fit-width pans horizontally when zoomed in
+  const fwZoomedShiftPan = resolveViewportWheelAction({
+    deltaX: 0,
+    deltaY: 120,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: true,
+    scrollable: true,
+    scrollAxis: 'y',
+    canScrollX: true,
+    canScrollY: true,
+    scale: 1.5,
+    oneHandedWheelZoom: true,
+  });
+  assert.deepEqual(fwZoomedShiftPan, { kind: 'scroll', dx: 120, dy: 0 });
+
+  // Fit-height in one-handed mode: main wheel still zooms even when zoomed in (canScrollY=true)
+  const fhZoomedMainZoom = resolveViewportWheelAction({
+    deltaX: 0,
+    deltaY: -100,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    scrollable: true,
+    scrollAxis: 'x',
+    canScrollX: true,
+    canScrollY: true,
+    scale: 1.4,
+    oneHandedWheelZoom: true,
+  });
+  assert.equal(fhZoomedMainZoom.kind, 'zoom');
+  assert.equal(fhZoomedMainZoom.stepDelta, 0.05);
+
+  // Fit-height in one-handed mode with narrow gallery image (no X overflow at 1x): side wheel steps slides
+  const fhNarrowSlide = resolveViewportWheelAction({
+    deltaX: 120,
+    deltaY: 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    scrollable: true,
+    scrollAxis: 'x',
+    canScrollX: false,
+    canScrollY: false,
+    scale: 1,
+    oneHandedWheelZoom: true,
+    canSlideHorizontally: true,
+  });
+  assert.deepEqual(fhNarrowSlide, { kind: 'slide', dir: 'next' });
 });
 
 test('resolveScrollEdgeSwipe only triggers navigation when already pinned at the scroll edge', () => {

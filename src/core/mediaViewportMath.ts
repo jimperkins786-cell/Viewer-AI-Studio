@@ -68,25 +68,39 @@ export function resolveViewportWheelAction(params: ViewportWheelParams): Viewpor
   const hx = rawHx !== 0 ? rawHx : params.shiftKey ? rawVy : 0;
   const vy = params.shiftKey && rawHx === 0 ? 0 : rawVy;
 
-  // One-handed cross-axis wheel zoom (Keychron M6 side wheel + main wheel)
+  // One-handed cross-axis wheel zoom (Keychron M6 side wheel + main wheel).
+  // Behavior is strictly determined by the active fit mode so hiding/showing HUD or zooming
+  // never unexpectedly flips what each wheel does.
   if (params.oneHandedWheelZoom) {
     if (params.scrollable && params.scrollAxis === 'y') {
-      // Fit-width / vertical strip: main wheel scrolls vertically, side wheel zooms 5%
-      if (hx !== 0 && Math.abs(hx) >= Math.abs(vy)) {
-        return stepZoomAction(hx);
+      // Fit-width / vertical strip:
+      // - Shift + main wheel pans horizontally if overflowing
+      // - Side thumb wheel (rawHx) ALWAYS zooms 5%
+      // - Main wheel (rawVy) ALWAYS scrolls vertically
+      if (params.shiftKey && rawHx === 0 && rawVy !== 0 && params.canScrollX) {
+        return { kind: 'scroll', dx: rawVy, dy: 0 };
       }
-      if (vy !== 0 && params.canScrollY) {
-        return { kind: 'scroll', dx: 0, dy: vy };
+      if (rawHx !== 0 && Math.abs(rawHx) >= Math.abs(rawVy)) {
+        return stepZoomAction(rawHx);
+      }
+      if (rawVy !== 0 && params.canScrollY) {
+        return { kind: 'scroll', dx: 0, dy: rawVy };
       }
       return { kind: 'passthrough' };
     }
     if (params.scrollable && params.scrollAxis === 'x') {
-      // Fit-height / horizontal strip: side wheel pans horizontally, main wheel zooms 5%
-      if (vy !== 0 && Math.abs(vy) >= Math.abs(hx)) {
-        return stepZoomAction(vy);
+      // Fit-height / horizontal strip:
+      // - Side thumb wheel (or Shift + wheel) pans horizontally (or steps slides if no X overflow at 1x)
+      // - Main wheel (vy) ALWAYS zooms 5%
+      if (hx !== 0 && Math.abs(hx) > Math.abs(vy)) {
+        if (params.canScrollX) return { kind: 'scroll', dx: hx, dy: 0 };
+        if (params.scale <= 1.02 && params.canSlideHorizontally) {
+          return { kind: 'slide', dir: hx > 0 ? 'next' : 'prev' };
+        }
+        return { kind: 'passthrough' };
       }
-      if (hx !== 0 && params.canScrollX) {
-        return { kind: 'scroll', dx: hx, dy: 0 };
+      if (vy !== 0) {
+        return stepZoomAction(vy);
       }
       return { kind: 'passthrough' };
     }

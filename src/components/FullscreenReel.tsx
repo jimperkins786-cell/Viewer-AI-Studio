@@ -214,15 +214,22 @@ export function FullscreenReel() {
     if (isDockedBars || lastPointerTypeRef.current !== 'mouse' || !revealOnMove) toggleHud();
   }, [hudVisible, isDockedBars, toggleHud, revealOnMove]);
 
+  const hudVisibleRef = useRef(hudVisible);
+  hudVisibleRef.current = hudVisible;
+
   const handleStageDoubleClick = useCallback(() => {
+    // When UI/overlays are hidden (including in browser fullscreen), double-click reveals overlays
+    // while REMAINING in browser fullscreen. When overlays are visible, double-click hides them
+    // and enters browser fullscreen if not already in it.
+    if (!hudVisibleRef.current) {
+      setHudVisible(true);
+      setCursorHidden(false);
+      return;
+    }
     setHudVisible(false);
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-    if (typeof document !== 'undefined' && document.fullscreenEnabled) {
-      if (document.fullscreenElement) {
-        void document.exitFullscreen().catch(() => {});
-      } else {
-        void document.documentElement.requestFullscreen().catch(() => {});
-      }
+    if (typeof document !== 'undefined' && document.fullscreenEnabled && !document.fullscreenElement) {
+      void document.documentElement.requestFullscreen().catch(() => {});
     }
   }, []);
 
@@ -952,6 +959,8 @@ export function FullscreenReel() {
             isFullscreen
             resetKey={pinchResetKey}
             zoomResetNonce={zoomResetNonce}
+            zoomStepSignal={zoomStepSignal}
+            oneHandedWheelZoom={settings.reelWheelZoom}
             externalControlsVisible={hudVisible}
             controlsBottomInset={reelBarMode === 'overlay' ? bottomHudHeight : 0}
             fitMode={videoFit}
@@ -1049,7 +1058,6 @@ export function FullscreenReel() {
             scrollAxis={activeFitMode === 'fit-height' ? 'x' : 'y'}
             centerHorizontalOnLoad={false}
             oneHandedWheelZoom={settings.reelWheelZoom}
-            onMiddleClick={toggleHud}
             onDoubleClickStage={handleStageDoubleClick}
             className="no-scrollbar"
             doubleTapScale={2.2}
@@ -1057,7 +1065,7 @@ export function FullscreenReel() {
             onZoomChange={handleZoomChange}
           >
             {activeFitMode === 'fit-height' ? (
-              <div className="h-full flex items-center gap-1 px-2 shrink-0">
+              <div className="m-auto flex items-center gap-1 px-2 shrink-0">
                 {gallery.map((item, idx) =>
                   item.mp4Url ? (
                     <video
@@ -1068,7 +1076,7 @@ export function FullscreenReel() {
                       autoPlay
                       loop
                       muted
-                      className="h-[calc(100dvh*var(--strip-zoom,1))] w-auto max-w-none shrink-0 select-none"
+                      className="h-[calc(var(--stage-h,100dvh)*var(--strip-zoom,1))] w-auto max-w-none shrink-0 select-none"
                     />
                   ) : (
                     <ProgressiveImage
@@ -1076,15 +1084,15 @@ export function FullscreenReel() {
                       src={item.gifUrl || resolveGalleryItemUrlForQuality(item, activeQuality)}
                       previewSrc={item.lowUrl || item.url}
                       alt={item.caption || `Page ${idx + 1}`}
-                      className="h-[calc(100dvh*var(--strip-zoom,1))] w-auto max-w-none shrink-0 select-none"
+                      className="h-[calc(var(--stage-h,100dvh)*var(--strip-zoom,1))] w-auto max-w-none shrink-0 select-none"
                     />
                   ),
                 )}
               </div>
             ) : (
-              <div className={`w-full py-3 ${activeFitMode === 'fit-width' ? 'px-0' : 'px-1.5 sm:px-3'}`}>
+              <div className={`w-full my-auto py-3 ${activeFitMode === 'fit-width' ? 'px-0' : 'px-1.5 sm:px-3'}`}>
                 <div
-                  className="mx-auto flex flex-col items-center gap-0.5"
+                  className="mx-auto flex flex-col items-center gap-0.5 w-full"
                   style={
                     activeFitMode === 'fit-width'
                       ? undefined
@@ -1129,7 +1137,6 @@ export function FullscreenReel() {
             scrollAxis={scrollAxisForFitMode(activeFitMode)}
             oneHandedWheelZoom={settings.reelWheelZoom}
             onHorizontalWheelStep={(dir) => (dir === 'next' ? goNextSlideOrPost() : goPrevSlideOrPost())}
-            onMiddleClick={toggleHud}
             onDoubleClickStage={handleStageDoubleClick}
             className="no-scrollbar"
             doubleTapScale={2.2}
@@ -1139,16 +1146,16 @@ export function FullscreenReel() {
             <div
               className={
                 activeFitMode === 'fit-height'
-                  ? 'mx-auto min-h-full flex items-center justify-center gap-2 px-2 shrink-0'
+                  ? 'm-auto flex items-center justify-center gap-2 px-2 shrink-0'
                   : activeFitMode === 'fit-width'
-                    ? 'w-full min-h-full flex items-start justify-center gap-1 py-2'
+                    ? 'w-full m-auto flex items-start justify-center gap-1 py-2'
                     : 'w-full h-full flex items-center justify-center gap-2 p-2 sm:p-4'
               }
             >
               {[gallery[slideIdx], gallery[slideIdx + 1]].filter(Boolean).map((item) => {
                 const spreadMediaClass =
                   activeFitMode === 'fit-height'
-                    ? 'h-[calc(100dvh*var(--strip-zoom,1))] w-auto max-w-none shrink-0 select-none'
+                    ? 'h-[calc(var(--stage-h,100dvh)*var(--strip-zoom,1))] w-auto max-w-none shrink-0 select-none'
                     : activeFitMode === 'fit-width'
                       ? 'w-[49.5%] h-auto select-none'
                       : 'max-h-full max-w-[49%] object-contain select-none';
@@ -1179,10 +1186,19 @@ export function FullscreenReel() {
           <PinchZoomContainer
             resetKey={`${pinchResetKey}:${videoFit}`}
             zoomResetNonce={zoomResetNonce}
+            zoomStepSignal={zoomStepSignal}
             carryRef={carriedZoomRef}
+            minScale={videoFit === 'fit-width' || videoFit === 'fit-height' ? 0.5 : 1}
             onSwipePastEdge={handleSwipePastEdge}
             scrollable={videoFit === 'fit-width' || videoFit === 'fit-height'}
             scrollAxis={videoFit === 'fit-height' ? 'x' : 'y'}
+            oneHandedWheelZoom={settings.reelWheelZoom}
+            onHorizontalWheelStep={
+              gallery.length > 1
+                ? (dir) => (dir === 'next' ? goNextSlideOrPost() : goPrevSlideOrPost())
+                : undefined
+            }
+            onDoubleClickStage={handleStageDoubleClick}
             className="no-scrollbar"
             doubleTapScale={2.2}
             onTap={handleTapWithEdges}
@@ -1191,9 +1207,9 @@ export function FullscreenReel() {
             <div
               className={
                 videoFit === 'fit-width'
-                  ? 'w-full min-h-full flex items-center justify-center'
+                  ? 'w-full m-auto flex items-center justify-center'
                   : videoFit === 'fit-height'
-                    ? 'mx-auto min-h-full flex items-center shrink-0'
+                    ? 'm-auto flex items-center shrink-0'
                     : 'w-full h-full flex items-center justify-center'
               }
             >
@@ -1210,7 +1226,7 @@ export function FullscreenReel() {
                   videoFit === 'fit-width'
                     ? 'w-full h-auto block select-none'
                     : videoFit === 'fit-height'
-                      ? 'h-[calc(100%*var(--strip-zoom,1))] w-auto max-w-none block select-none'
+                      ? 'h-[calc(var(--stage-h,100dvh)*var(--strip-zoom,1))] w-auto max-w-none block select-none'
                       : 'max-w-full max-h-full w-full h-full object-contain select-none'
                 }
               />
@@ -1232,7 +1248,6 @@ export function FullscreenReel() {
                 ? (dir) => (dir === 'next' ? goNextSlideOrPost() : goPrevSlideOrPost())
                 : undefined
             }
-            onMiddleClick={toggleHud}
             onDoubleClickStage={handleStageDoubleClick}
             className="no-scrollbar"
             doubleTapScale={settings.doubleClickZoomScale || 2.5}
@@ -1242,11 +1257,11 @@ export function FullscreenReel() {
             <div
               className={
                 activeFitMode === 'fit-width'
-                  ? 'w-full min-h-full flex items-start justify-center py-2'
+                  ? 'w-full m-auto flex items-center justify-center py-2'
                   : activeFitMode === 'fit-height'
-                    ? 'mx-auto min-h-full flex items-center shrink-0'
+                    ? 'm-auto flex items-center shrink-0'
                     : activeFitMode === 'actual'
-                      ? 'min-w-full min-h-full flex items-center justify-center'
+                      ? 'm-auto flex items-center justify-center'
                       : 'w-full h-full flex items-center justify-center'
               }
             >
@@ -1260,7 +1275,7 @@ export function FullscreenReel() {
                   activeFitMode === 'fit-width'
                     ? 'w-full h-auto select-none'
                     : activeFitMode === 'fit-height'
-                      ? 'h-[calc(100%*var(--strip-zoom,1))] w-auto max-w-none select-none'
+                      ? 'h-[calc(var(--stage-h,100dvh)*var(--strip-zoom,1))] w-auto max-w-none select-none'
                       : activeFitMode === 'actual'
                         ? 'max-w-none select-none'
                         : 'max-w-full max-h-full object-contain select-none'
@@ -1582,7 +1597,7 @@ export function FullscreenReel() {
                   })}
                 </div>
               )}
-              {isVisualStage && !isMotionStage && (
+              {isVisualStage && (
                 <div className="flex items-center gap-0.5 px-1 py-0.5 rounded-lg bg-white/[0.06] border border-white/10">
                   <button
                     type="button"

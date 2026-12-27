@@ -62,6 +62,7 @@ export function PostPictureLink({ children }: { children: React.ReactNode }) {
     <a
       href={to}
       data-app-link=""
+      data-picture-link=""
       draggable={false}
       tabIndex={-1}
       className="contents"

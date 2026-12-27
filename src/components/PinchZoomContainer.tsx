@@ -49,14 +49,16 @@ interface PinchZoomContainerProps {
   oneHandedWheelZoom?: boolean;
   /** Called when horizontal side wheel / tilt steps slides in carousel mode. */
   onHorizontalWheelStep?: (dir: 'prev' | 'next') => void;
-  /** Called on a short middle mouse click (without scroll/drag). Suppresses Chrome autoscroll. */
-  onMiddleClick?: () => void;
-  /** Optional double-click override (e.g. enter browser fullscreen & hide UI). */
+  /** Optional double-click override (e.g. hide/show UI while keeping fullscreen). */
   onDoubleClickStage?: () => void;
   className?: string;
   onTap?: (e: React.MouseEvent<HTMLDivElement>) => void;
   onZoomChange?: (status: PinchZoomStatus) => void;
 }
+
+const INTERACTIVE_TARGET_SELECTOR =
+  'button, a:not([data-picture-link]), input, textarea, select, [data-testid="video-controls-overlay"]';
+const SCROLL_OVERFLOW_EPS = 4;
 
 export function PinchZoomContainer({
   children,
@@ -73,7 +75,6 @@ export function PinchZoomContainer({
   doubleTapScale = 2.4,
   oneHandedWheelZoom = false,
   onHorizontalWheelStep,
-  onMiddleClick,
   onDoubleClickStage,
   className = '',
   onTap,
@@ -134,12 +135,48 @@ export function PinchZoomContainer({
   const [dragging, setDragging] = useState(false);
 
   const suppressClickUntilRef = useRef(0);
+  const suppressAuxClickUntilRef = useRef(0);
   const lastTapTimeRef = useRef(0);
   const singleTapTimerRef = useRef<number | null>(null);
   const safariGestureStartScaleRef = useRef<number | null>(null);
   const middleHeldRef = useRef(false);
   const middleUsedRef = useRef(false);
   const lastWheelSlideAtRef = useRef(0);
+
+  // Keep frequently-changing callbacks in refs so HUD visibility toggles never tear down wheel/mouse listeners
+  const onHorizontalWheelStepRef = useRef(onHorizontalWheelStep);
+  onHorizontalWheelStepRef.current = onHorizontalWheelStep;
+  const onDoubleClickStageRef = useRef(onDoubleClickStage);
+  onDoubleClickStageRef.current = onDoubleClickStage;
+  const onTapRef = useRef(onTap);
+  onTapRef.current = onTap;
+
+  // Measure actual stage size into CSS vars (--stage-w / --stage-h) so fit-height and comic layouts
+  // match the real stage box both when docked HUD bars are shown and when UI is hidden.
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncStageVars = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0) el.style.setProperty('--stage-w', `${w}px`);
+      if (h > 0) el.style.setProperty('--stage-h', `${h}px`);
+      if (
+        scrollable &&
+        scrollAxis === 'x' &&
+        centerHorizontalOnLoad &&
+        Math.abs(stateRef.current.scale - 1) <= 0.02
+      ) {
+        const spare = el.scrollWidth - el.clientWidth;
+        if (spare > SCROLL_OVERFLOW_EPS) el.scrollLeft = spare / 2;
+      }
+    };
+    syncStageVars();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => syncStageVars());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [scrollable, scrollAxis, centerHorizontalOnLoad]);
 
   const emitStatus = useCallback(
     (s: number, isPinching: boolean, lastPinchEndMs: number) => {
@@ -559,8 +596,8 @@ export function PinchZoomContainer({
       const target = e.target as HTMLElement | null;
       if (target?.closest('[data-testid="video-controls-overlay"]')) return;
 
-      const canScrollX = el.scrollWidth > el.clientWidth + 1;
-      const canScrollY = el.scrollHeight > el.clientHeight + 1;
+      const canScrollX = el.scrollWidth > el.clientWidth + SCROLL_OVERFLOW_EPS;
+      const canScrollY = el.scrollHeight > el.clientHeight + SCROLL_OVERFLOW_EPS;
 
       const action = resolveViewportWheelAction({
         deltaX: e.deltaX,
@@ -576,7 +613,7 @@ export function PinchZoomContainer({
         scale: stateRef.current.scale,
         middleHeld: middleHeldRef.current,
         oneHandedWheelZoom,
-        canSlideHorizontally: Boolean(onHorizontalWheelStep),
+        canSlideHorizontally: Boolean(onHorizontalWheelStepRef.current),
       });
 
       if (action.kind === 'zoom') {
@@ -610,13 +647,13 @@ export function PinchZoomContainer({
         return;
       }
 
-      if (action.kind === 'slide' && onHorizontalWheelStep) {
+      if (action.kind === 'slide' && onHorizontalWheelStepRef.current) {
         e.preventDefault();
         e.stopPropagation();
         const now = Date.now();
         if (now - lastWheelSlideAtRef.current >= 220) {
           lastWheelSlideAtRef.current = now;
-          onHorizontalWheelStep(action.dir);
+          onHorizontalWheelStepRef.current(action.dir);
         }
         return;
       }
@@ -686,7 +723,7 @@ export function PinchZoomContainer({
       el.removeEventListener('gesturechange', onGestureChange as EventListener);
       el.removeEventListener('gestureend', onGestureEnd as EventListener);
     };
-  }, [minScale, maxScale, scrollable, scrollAxis, oneHandedWheelZoom, onHorizontalWheelStep, applyScrollZoom, applyTransform, emitStatus]);
+  }, [minScale, maxScale, scrollable, scrollAxis, oneHandedWheelZoom, applyScrollZoom, applyTransform, emitStatus]);
 
   // Window-level mousemove/mouseup tracking so left-click drag pans smoothly past container edges
   useEffect(() => {
@@ -711,9 +748,10 @@ export function PinchZoomContainer({
         const wasUsed = middleUsedRef.current;
         middleHeldRef.current = false;
         middleUsedRef.current = false;
-        if (!wasUsed && onMiddleClick) {
+        if (wasUsed) {
+          // Suppress browser auxclick (new-tab open) when middle-button was held to wheel-zoom
+          suppressAuxClickUntilRef.current = Date.now() + 350;
           e.preventDefault();
-          onMiddleClick();
         }
       }
       const drag = mousePanRef.current;
@@ -725,20 +763,28 @@ export function PinchZoomContainer({
       setActiveGesture(false);
       setDragging(false);
     };
+    const onWinAuxClick = (e: MouseEvent) => {
+      if (e.button === 1 && (middleUsedRef.current || Date.now() < suppressAuxClickUntilRef.current)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
     window.addEventListener('mousemove', onWinMove);
     window.addEventListener('mouseup', onWinUp);
+    window.addEventListener('auxclick', onWinAuxClick, true);
     return () => {
       window.removeEventListener('mousemove', onWinMove);
       window.removeEventListener('mouseup', onWinUp);
+      window.removeEventListener('auxclick', onWinAuxClick, true);
     };
-  }, [applyTransform, onMiddleClick]);
+  }, [applyTransform]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button, a, input, textarea, select, [data-testid="video-controls-overlay"]')) {
+    if (target?.closest(INTERACTIVE_TARGET_SELECTOR)) {
       return;
     }
-    // Middle mouse button: suppress Chrome autoscroll; hold+wheel zooms 5%, short click runs onMiddleClick
+    // Middle mouse button: suppress Chrome autoscroll; hold+wheel zooms 5% (short middle-click does not toggle UI)
     if (e.button === 1) {
       e.preventDefault();
       middleHeldRef.current = true;
@@ -748,7 +794,9 @@ export function PinchZoomContainer({
     if (e.button !== 0) return;
     const el = containerRef.current;
     if (scrollable && el) {
-      const canPan = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+      const canPan =
+        el.scrollWidth > el.clientWidth + SCROLL_OVERFLOW_EPS ||
+        el.scrollHeight > el.clientHeight + SCROLL_OVERFLOW_EPS;
       if (!canPan) return;
       e.preventDefault();
       mousePanRef.current = {
@@ -795,19 +843,21 @@ export function PinchZoomContainer({
       return;
     }
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button, a, input, [data-testid="video-controls-overlay"]')) {
+    if (target?.closest(INTERACTIVE_TARGET_SELECTOR)) {
       return;
     }
 
     const now = Date.now();
-    if ((onDoubleClickStage || doubleTapScale > 1) && now - lastTapTimeRef.current < 260) {
+    const doubleClickStage = onDoubleClickStageRef.current;
+    const tapHandler = onTapRef.current;
+    if ((doubleClickStage || doubleTapScale > 1) && now - lastTapTimeRef.current < 260) {
       lastTapTimeRef.current = 0;
       if (singleTapTimerRef.current) {
         window.clearTimeout(singleTapTimerRef.current);
         singleTapTimerRef.current = null;
       }
-      if (onDoubleClickStage) {
-        onDoubleClickStage();
+      if (doubleClickStage) {
+        doubleClickStage();
         return;
       }
       if (scrollable) {
@@ -834,9 +884,9 @@ export function PinchZoomContainer({
     }
 
     lastTapTimeRef.current = now;
-    if (onTap) {
-      if (!onDoubleClickStage && doubleTapScale <= 1) {
-        onTap(e);
+    if (tapHandler) {
+      if (!doubleClickStage && doubleTapScale <= 1) {
+        tapHandler(e);
         return;
       }
       const capturedCurrentTarget = e.currentTarget || containerRef.current;
@@ -851,8 +901,8 @@ export function PinchZoomContainer({
       if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
       singleTapTimerRef.current = window.setTimeout(() => {
         singleTapTimerRef.current = null;
-        onTap(safeEvent);
-      }, 210);
+        onTapRef.current?.(safeEvent);
+      }, 220);
     }
   };
 
@@ -900,14 +950,14 @@ export function PinchZoomContainer({
         className={
           scrollable
             ? scrollAxis === 'x'
-              ? 'min-w-full min-h-full flex items-center justify-center w-max'
-              : 'w-full min-h-full'
+              ? 'min-w-full min-h-full flex items-center w-max'
+              : 'w-full min-h-full mx-auto flex flex-col'
             : 'w-full h-full flex items-center justify-center'
         }
         style={
           scrollable
             ? ({
-                ...(scrollAxis !== 'x' ? { width: `${scale * 100}%` } : {}),
+                ...(scrollAxis !== 'x' ? { width: `${scale * 100}%`, marginInline: 'auto' } : {}),
                 '--strip-zoom': scale,
               } as React.CSSProperties)
             : {

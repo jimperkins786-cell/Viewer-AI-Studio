@@ -89,6 +89,8 @@ interface UniversalMediaPlayerProps {
   /** Reset key & callbacks for fullscreen zoom/pan stage. */
   resetKey?: string | number;
   zoomResetNonce?: number;
+  zoomStepSignal?: { delta: number; nonce: number } | null;
+  oneHandedWheelZoom?: boolean;
   onZoomChange?: (status: PinchZoomStatus) => void;
   onSwipePastEdge?: (edge: SwipeEdge) => void;
   /** Sizes the video to a box chosen by the parent instead of the usual height limit. */
@@ -117,6 +119,8 @@ export function UniversalMediaPlayer({
   fitMode = 'fit',
   resetKey,
   zoomResetNonce = 0,
+  zoomStepSignal = null,
+  oneHandedWheelZoom = false,
   onZoomChange,
   onSwipePastEdge,
   boxStyle,
@@ -157,6 +161,7 @@ export function UniversalMediaPlayer({
     side: 'center',
   });
   const lastClickToggledPlayRef = useRef(false);
+  const singleClickTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const shouldPlayRef = useRef(false);
 
@@ -1084,7 +1089,7 @@ export function UniversalMediaPlayer({
     }
   };
 
-  const skipBy = (delta: number, e?: React.MouseEvent) => {
+  const skipBy = (delta: number, e?: React.MouseEvent, silent = false) => {
     e?.stopPropagation();
     const vEl = videoRef.current;
     if (!vEl) return;
@@ -1095,18 +1100,29 @@ export function UniversalMediaPlayer({
     setCurrentTime(next);
     setSeekFlash(delta < 0 ? '-5s' : '+5s');
     window.setTimeout(() => setSeekFlash(null), 550);
-    revealControlsBriefly(lastPointerTypeRef.current === 'touch' ? 4000 : 2800);
+    if (!silent) {
+      revealControlsBriefly(lastPointerTypeRef.current === 'touch' ? 4000 : 2800);
+    }
   };
 
   const skipByRef = useRef(skipBy);
   skipByRef.current = skipBy;
+
+  useEffect(() => {
+    return () => {
+      if (singleClickTimerRef.current) {
+        window.clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Left/Right arrow keys seek the active video by ±5s both inside Reels and outside Reels
   useEffect(() => {
     if (isFullscreen) {
       const onSeekEvent = (e: Event) => {
         const delta = (e as CustomEvent<{ delta?: number }>).detail?.delta;
-        if (typeof delta === 'number' && Number.isFinite(delta)) skipByRef.current(delta);
+        if (typeof delta === 'number' && Number.isFinite(delta)) skipByRef.current(delta, undefined, true);
       };
       window.addEventListener('viewer:video-seek', onSeekEvent);
       return () => window.removeEventListener('viewer:video-seek', onSeekEvent);
@@ -1129,7 +1145,7 @@ export function UniversalMediaPlayer({
       if (!isActiveWinner && !focusedHere) return;
       if (!inView && !focusedHere) return;
       e.preventDefault();
-      skipByRef.current(e.key === 'ArrowLeft' ? -5 : 5);
+      skipByRef.current(e.key === 'ArrowLeft' ? -5 : 5, undefined, true);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -1185,7 +1201,7 @@ export function UniversalMediaPlayer({
   };
 
   // Mobile tap reveals the video options overlay FIRST (never instant fullscreen!);
-  // Desktop click toggles play/pause; double-tap left/right seeks -5s / +5s.
+  // Desktop click toggles play/pause; double-tap left/right seeks -5s / +5s silently (without showing overlays).
   const handleSurfaceClick = (e: React.MouseEvent<HTMLDivElement>) => {
     e.stopPropagation();
     if (holdBoostActiveRef.current) return;
@@ -1201,12 +1217,17 @@ export function UniversalMediaPlayer({
       lastTapRef.current.side === side &&
       side !== 'center'
     ) {
-      // The first click of a mouse double-click already toggled playback; put it back so seeking never pauses a playing video.
+      if (singleClickTimerRef.current) {
+        window.clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+      // If a single click somehow toggled playback already, restore it cleanly
       if (lastClickToggledPlayRef.current) {
         togglePlay();
         lastClickToggledPlayRef.current = false;
       }
-      skipBy(side === 'left' ? -5 : 5);
+      // Silent seek: show only the ±5s pill, never reveal controls or fullscreen HUD
+      skipBy(side === 'left' ? -5 : 5, undefined, true);
       lastTapRef.current.time = 0;
       return;
     }
@@ -1214,39 +1235,56 @@ export function UniversalMediaPlayer({
     lastTapRef.current = { time: now, side };
     lastClickToggledPlayRef.current = false;
 
-    // In the reel a mouse reveals the controls just by moving, so a click is free to play/pause.
-    if (
-      isFullscreen &&
-      onSurfaceTap &&
-      (lastPointerTypeRef.current !== 'mouse' || settings.reelMouseReveal === 'click')
-    ) {
-      onSurfaceTap();
-      return;
+    const runSingleClick = () => {
+      // In the reel a mouse reveals the controls just by moving, so a click is free to play/pause.
+      if (
+        isFullscreen &&
+        onSurfaceTap &&
+        (lastPointerTypeRef.current !== 'mouse' || settings.reelMouseReveal === 'click')
+      ) {
+        onSurfaceTap();
+        return;
+      }
+      if (isFullscreen && onSurfaceTap) {
+        lastClickToggledPlayRef.current = true;
+        togglePlay();
+        return;
+      }
+
+      const isTouchOrMobileViewport =
+        lastPointerTypeRef.current === 'touch' ||
+        lastPointerTypeRef.current === 'pen' ||
+        (typeof window !== 'undefined' &&
+          (window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 768));
+
+      const action = resolveVideoTapAction({
+        isTouchInteraction: isTouchOrMobileViewport,
+        controlsVisible,
+      });
+
+      if (action === 'show_overlay') {
+        revealControlsBriefly(4200);
+      } else if (action === 'hide_overlay') {
+        hideControlsNow();
+      } else {
+        lastClickToggledPlayRef.current = true;
+        togglePlay();
+      }
+    };
+
+    if (singleClickTimerRef.current) {
+      window.clearTimeout(singleClickTimerRef.current);
+      singleClickTimerRef.current = null;
     }
-    if (isFullscreen && onSurfaceTap) {
-      lastClickToggledPlayRef.current = true;
-      togglePlay();
-      return;
-    }
-
-    const isTouchOrMobileViewport =
-      lastPointerTypeRef.current === 'touch' ||
-      lastPointerTypeRef.current === 'pen' ||
-      (typeof window !== 'undefined' &&
-        (window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 768));
-
-    const action = resolveVideoTapAction({
-      isTouchInteraction: isTouchOrMobileViewport,
-      controlsVisible,
-    });
-
-    if (action === 'show_overlay') {
-      revealControlsBriefly(4200);
-    } else if (action === 'hide_overlay') {
-      hideControlsNow();
+    // Defer left/right edge single-clicks slightly when double-tap seek is on so double-clicking
+    // never flashes overlays or briefly pauses playback. Center clicks stay instant!
+    if (settings.enableDoubleTapSeek && side !== 'center') {
+      singleClickTimerRef.current = window.setTimeout(() => {
+        singleClickTimerRef.current = null;
+        runSingleClick();
+      }, 230);
     } else {
-      lastClickToggledPlayRef.current = true;
-      togglePlay();
+      runSingleClick();
     }
   };
 
@@ -1751,8 +1789,8 @@ export function UniversalMediaPlayer({
             ? fitMode === 'fit-width'
               ? 'w-full h-auto block select-none'
               : fitMode === 'fit-height'
-                ? 'h-[calc(100dvh*var(--strip-zoom,1))] w-auto max-w-none block select-none'
-                : 'max-w-full max-h-[100dvh] w-full h-full object-contain select-none'
+                ? 'h-[calc(var(--stage-h,100dvh)*var(--strip-zoom,1))] w-auto max-w-none block select-none'
+                : 'max-w-full max-h-[var(--stage-h,100dvh)] w-full h-full object-contain select-none'
             : `w-full ${boxStyle && boxStretches ? 'object-fill' : boxStyle && boxCrops ? 'object-cover' : 'object-contain'} ${boxStyle ? '' : 'max-h-[75dvh]'}`
       }
     />
@@ -1789,8 +1827,11 @@ export function UniversalMediaPlayer({
         <PinchZoomContainer
           resetKey={`${resetKey ?? ''}:${fitMode}`}
           zoomResetNonce={zoomResetNonce}
+          zoomStepSignal={zoomStepSignal}
+          minScale={fullscreenScrollable ? 0.5 : 1}
           scrollable={fullscreenScrollable}
           scrollAxis={fitMode === 'fit-height' ? 'x' : 'y'}
+          oneHandedWheelZoom={oneHandedWheelZoom}
           doubleTapScale={0}
           className="no-scrollbar"
           onZoomChange={onZoomChange}
@@ -1800,9 +1841,9 @@ export function UniversalMediaPlayer({
           <div
             className={
               fitMode === 'fit-width'
-                ? 'w-full min-h-full flex items-center justify-center'
+                ? 'w-full m-auto flex items-center justify-center'
                 : fitMode === 'fit-height'
-                  ? 'mx-auto min-h-full flex items-center shrink-0'
+                  ? 'm-auto flex items-center shrink-0'
                   : 'w-full h-full flex items-center justify-center'
             }
           >
