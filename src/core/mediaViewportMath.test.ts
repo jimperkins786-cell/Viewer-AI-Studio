@@ -177,6 +177,111 @@ test('Non-scrollable zoomed mode pans with wheel and does not hijack unzoomed wh
   assert.deepEqual(unzoomed, { kind: 'passthrough' });
 });
 
+test('One-handed wheel zoom and middle-hold wheel zoom resolve 5% steps and carousel side-wheel slide stepping', () => {
+  // Middle-hold + main wheel zooms 5% anywhere
+  const midZoomIn = resolveViewportWheelAction({
+    deltaX: 0,
+    deltaY: -100,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    scrollable: true,
+    scrollAxis: 'both',
+    canScrollX: true,
+    canScrollY: true,
+    scale: 1.5,
+    middleHeld: true,
+  });
+  assert.equal(midZoomIn.kind, 'zoom');
+  assert.equal(midZoomIn.stepDelta, 0.05);
+
+  // Fit-width with oneHandedWheelZoom: main wheel scrolls Y, side wheel zooms 5%
+  const fwScroll = resolveViewportWheelAction({
+    deltaX: 0,
+    deltaY: 120,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    scrollable: true,
+    scrollAxis: 'y',
+    canScrollX: false,
+    canScrollY: true,
+    scale: 1,
+    oneHandedWheelZoom: true,
+  });
+  assert.deepEqual(fwScroll, { kind: 'scroll', dx: 0, dy: 120 });
+
+  const fwSideZoom = resolveViewportWheelAction({
+    deltaX: -120,
+    deltaY: 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    scrollable: true,
+    scrollAxis: 'y',
+    canScrollX: false,
+    canScrollY: true,
+    scale: 1,
+    oneHandedWheelZoom: true,
+  });
+  assert.equal(fwSideZoom.kind, 'zoom');
+  assert.equal(fwSideZoom.stepDelta, 0.05);
+
+  // Fit-height with oneHandedWheelZoom: side wheel pans X, main wheel zooms 5%
+  const fhSidePan = resolveViewportWheelAction({
+    deltaX: 100,
+    deltaY: 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    scrollable: true,
+    scrollAxis: 'x',
+    canScrollX: true,
+    canScrollY: false,
+    scale: 1,
+    oneHandedWheelZoom: true,
+  });
+  assert.deepEqual(fhSidePan, { kind: 'scroll', dx: 100, dy: 0 });
+
+  const fhMainZoom = resolveViewportWheelAction({
+    deltaX: 0,
+    deltaY: 100,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    scrollable: true,
+    scrollAxis: 'x',
+    canScrollX: true,
+    canScrollY: false,
+    scale: 1,
+    oneHandedWheelZoom: true,
+  });
+  assert.equal(fhMainZoom.kind, 'zoom');
+  assert.equal(fhMainZoom.stepDelta, -0.05);
+
+  // Carousel mode at 1x: side wheel steps slides
+  const slideNext = resolveViewportWheelAction({
+    deltaX: 120,
+    deltaY: 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    scrollable: false,
+    scrollAxis: 'both',
+    canScrollX: false,
+    canScrollY: false,
+    scale: 1,
+    canSlideHorizontally: true,
+  });
+  assert.deepEqual(slideNext, { kind: 'slide', dir: 'next' });
+});
+
 test('resolveScrollEdgeSwipe only triggers navigation when already pinned at the scroll edge', () => {
   // Mid-scroll horizontally: must NOT swipe to next slide!
   assert.equal(

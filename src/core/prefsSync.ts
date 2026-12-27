@@ -50,6 +50,7 @@ export const DEVICE_SETTING_KEYS: ReadonlySet<string> = new Set<keyof ViewerSett
   'autoFitDirection',
   'autoFitMarginPx',
   'reelSideButtons',
+  'reelWheelZoom',
   'enableSavedFeeds',
   'keepSaved',
   'keepLimitGb',
@@ -1337,7 +1338,8 @@ export class PrefsTracker {
       }
       return false;
     };
-    const orderMoved = differs('order');
+    const orderDiffers = (ns: string): boolean =>
+      canonicalJson(before.regs.order.get(ns)?.v) !== canonicalJson(merged.regs.order.get(ns)?.v);
     const patch: PrefsPatch = {};
     const rec = <T>(ns: SyncNamespace): Record<string, T> => {
       const out: Record<string, T> = {};
@@ -1354,12 +1356,12 @@ export class PrefsTracker {
     if (adopted) patch.settings = { ...(patch.settings || {}), ...adopted };
     if (differs('weight')) patch.weightsBySub = rec('weight');
     if (differs('wset')) patch.weightSets = buildWeightSets(merged);
-    if (differs('feed') || orderMoved) patch.customFeeds = buildFeeds(merged, resolvedOrder(merged, 'feed'));
-    if (differs('group') || orderMoved) patch.feedGroups = buildGroups(merged, resolvedOrder(merged, 'group'));
-    if (differs('folder') || differs('member') || orderMoved) {
+    if (differs('feed') || orderDiffers('feed')) patch.customFeeds = buildFeeds(merged, resolvedOrder(merged, 'feed'));
+    if (differs('group') || orderDiffers('group')) patch.feedGroups = buildGroups(merged, resolvedOrder(merged, 'group'));
+    if (differs('folder') || differs('member') || orderDiffers('folder')) {
       patch.savedFolders = buildFolders(merged, resolvedOrder(merged, 'folder'));
     }
-    if (differs('preset') || orderMoved) {
+    if (differs('preset') || orderDiffers('preset')) {
       patch.filterPresets = buildPresets(merged, resolvedOrder(merged, 'preset'));
     }
     if (differs('follow')) patch.followedUsers = newestFirst('follow');

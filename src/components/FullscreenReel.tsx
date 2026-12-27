@@ -14,6 +14,7 @@ import {
   GalleryHorizontalEnd,
   Grid,
   Maximize,
+  Mouse,
   MoveHorizontal,
   MoveVertical,
   MessageSquare,
@@ -24,6 +25,8 @@ import {
   Share2,
   Sparkles,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { useViewerStore } from '../store/viewerStore';
 import { clearCurrentReelView, setCurrentReelView } from '../core/tabClone';
@@ -136,6 +139,10 @@ export function FullscreenReel() {
   );
   const [currentZoom, setCurrentZoom] = useState(1);
   const [zoomResetNonce, setZoomResetNonce] = useState(0);
+  const [zoomStepSignal, setZoomStepSignal] = useState<{ delta: number; nonce: number } | null>(null);
+  const stepZoom = useCallback((delta: number) => {
+    setZoomStepSignal((prev) => ({ delta, nonce: (prev?.nonce || 0) + 1 }));
+  }, []);
 
   const [imgRotation, setImgRotation] = useState(0);
   const [imgFlipped, setImgFlipped] = useState(false);
@@ -197,8 +204,26 @@ export function FullscreenReel() {
 
   const revealOnMove = !isDockedBars && settings.reelMouseReveal !== 'click';
   const handleStageTap = useCallback(() => {
+    // Clicking when the UI is hidden always brings it back (even in mouse-move reveal mode).
+    if (!hudVisible) {
+      setHudVisible(true);
+      setCursorHidden(false);
+      return;
+    }
     if (isDockedBars || lastPointerTypeRef.current !== 'mouse' || !revealOnMove) toggleHud();
-  }, [isDockedBars, toggleHud, revealOnMove]);
+  }, [hudVisible, isDockedBars, toggleHud, revealOnMove]);
+
+  const handleStageDoubleClick = useCallback(() => {
+    setHudVisible(false);
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    if (typeof document !== 'undefined' && document.fullscreenEnabled) {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      } else {
+        void document.documentElement.requestFullscreen().catch(() => {});
+      }
+    }
+  }, []);
 
   const reelOpen = Boolean(reelContext);
   useEffect(() => {
@@ -928,6 +953,9 @@ export function FullscreenReel() {
             onZoomChange={handleZoomChange}
             onSwipePastEdge={handleSwipePastEdge}
             onSurfaceTap={handleStageTap}
+            onHoldBoostChange={(active) => {
+              if (active) setHudVisible(false);
+            }}
             onLoopComplete={
               slideshowOn || settings.reelAutoAdvanceLoops > 0 ? handleVideoLoopComplete : undefined
             }
@@ -1008,11 +1036,16 @@ export function FullscreenReel() {
           <PinchZoomContainer
             resetKey={`${pinchResetKey}:${activeFitMode}`}
             zoomResetNonce={zoomResetNonce}
+            zoomStepSignal={zoomStepSignal}
             carryRef={carriedZoomRef}
+            minScale={0.5}
             onSwipePastEdge={handleSwipePastEdge}
             scrollable
             scrollAxis={activeFitMode === 'fit-height' ? 'x' : 'y'}
             centerHorizontalOnLoad={false}
+            oneHandedWheelZoom={settings.reelWheelZoom}
+            onMiddleClick={toggleHud}
+            onDoubleClickStage={handleStageDoubleClick}
             className="no-scrollbar"
             doubleTapScale={2.2}
             onTap={handleStageTap}
@@ -1083,10 +1116,16 @@ export function FullscreenReel() {
           <PinchZoomContainer
             resetKey={`${pinchResetKey}:${activeFitMode}`}
             zoomResetNonce={zoomResetNonce}
+            zoomStepSignal={zoomStepSignal}
             carryRef={carriedZoomRef}
+            minScale={isScrollableFitMode(activeFitMode) ? 0.5 : 1}
             onSwipePastEdge={handleSwipePastEdge}
             scrollable={isScrollableFitMode(activeFitMode)}
             scrollAxis={scrollAxisForFitMode(activeFitMode)}
+            oneHandedWheelZoom={settings.reelWheelZoom}
+            onHorizontalWheelStep={(dir) => (dir === 'next' ? goNextSlideOrPost() : goPrevSlideOrPost())}
+            onMiddleClick={toggleHud}
+            onDoubleClickStage={handleStageDoubleClick}
             className="no-scrollbar"
             doubleTapScale={2.2}
             onTap={handleTapWithEdges}
@@ -1176,10 +1215,20 @@ export function FullscreenReel() {
           <PinchZoomContainer
             resetKey={`${pinchResetKey}:${activeFitMode}`}
             zoomResetNonce={zoomResetNonce}
+            zoomStepSignal={zoomStepSignal}
             carryRef={carriedZoomRef}
+            minScale={isScrollableFitMode(activeFitMode) ? 0.5 : 1}
             onSwipePastEdge={handleSwipePastEdge}
             scrollable={isScrollableFitMode(activeFitMode)}
             scrollAxis={scrollAxisForFitMode(activeFitMode)}
+            oneHandedWheelZoom={settings.reelWheelZoom}
+            onHorizontalWheelStep={
+              gallery.length > 1
+                ? (dir) => (dir === 'next' ? goNextSlideOrPost() : goPrevSlideOrPost())
+                : undefined
+            }
+            onMiddleClick={toggleHud}
+            onDoubleClickStage={handleStageDoubleClick}
             className="no-scrollbar"
             doubleTapScale={settings.doubleClickZoomScale || 2.5}
             onTap={handleTapWithEdges}
@@ -1489,16 +1538,16 @@ export function FullscreenReel() {
             </div>
 
             <div className="flex items-center gap-1 ml-auto">
-              {currentZoom > 1.02 && (
+              {Math.abs(currentZoom - 1) > 0.01 && (
                 <button
                   type="button"
                   data-testid="reel-zoom-reset"
                   onClick={() => setZoomResetNonce((n) => n + 1)}
-                  title="Reset zoom to 1×"
-                  aria-label={`Reset zoom from ${currentZoom.toFixed(1)}x`}
+                  title="Reset zoom to 100%"
+                  aria-label={`Reset zoom from ${Math.round(currentZoom * 100)}%`}
                   className="min-h-[30px] px-2 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 font-mono-tabular text-[11px] font-semibold"
                 >
-                  {currentZoom.toFixed(1)}×
+                  {Math.round(currentZoom * 100)}%
                 </button>
               )}
               {isVisualStage && (
@@ -1528,38 +1577,79 @@ export function FullscreenReel() {
                   })}
                 </div>
               )}
-              {isSingleImageStage && (
+              {isVisualStage && !isMotionStage && (
                 <div className="flex items-center gap-0.5 px-1 py-0.5 rounded-lg bg-white/[0.06] border border-white/10">
                   <button
                     type="button"
-                    onClick={() => setActiveFitMode(activeFitMode === 'actual' ? 'fit' : 'actual')}
-                    aria-label="Actual size"
-                    aria-pressed={activeFitMode === 'actual'}
-                    title="Actual size (1:1)"
-                    className={`px-1.5 py-1 rounded font-mono-tabular text-[11px] ${
-                      activeFitMode === 'actual' ? 'bg-[var(--accent)] text-white' : 'hover:bg-white/15'
+                    onClick={() => stepZoom(-0.05)}
+                    aria-label="Zoom out 5%"
+                    title="Zoom out 5% (or Middle-hold + wheel)"
+                    data-testid="reel-zoom-out"
+                    className="p-1.5 min-h-[30px] min-w-[30px] flex items-center justify-center rounded hover:bg-white/15"
+                  >
+                    <ZoomOut className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stepZoom(0.05)}
+                    aria-label="Zoom in 5%"
+                    title="Zoom in 5% (or Middle-hold + wheel)"
+                    data-testid="reel-zoom-in"
+                    className="p-1.5 min-h-[30px] min-w-[30px] flex items-center justify-center rounded hover:bg-white/15"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => useViewerStore.getState().updateSettings({ reelWheelZoom: !settings.reelWheelZoom })}
+                    aria-label="Toggle one-handed wheel zoom"
+                    aria-pressed={settings.reelWheelZoom}
+                    title={
+                      settings.reelWheelZoom
+                        ? 'One-handed wheel zoom ON: side wheel zooms in Fit Width, main wheel zooms in Fit Height/Fit'
+                        : 'One-handed wheel zoom OFF (click to enable; Middle-hold + wheel always zooms)'
+                    }
+                    data-testid="reel-wheel-zoom-toggle"
+                    className={`p-1.5 min-h-[30px] min-w-[30px] flex items-center justify-center rounded ${
+                      settings.reelWheelZoom ? 'bg-[var(--accent)] text-white' : 'hover:bg-white/15'
                     }`}
                   >
-                    1:1
+                    <Mouse className="w-3.5 h-3.5" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setImgRotation((r) => (r + 90) % 360)}
-                    aria-label="Rotate 90 degrees"
-                    title="Rotate"
-                    className="p-1.5 rounded hover:bg-white/15"
-                  >
-                    <RotateCw className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setImgFlipped((f) => !f)}
-                    aria-label="Flip horizontally"
-                    title="Flip"
-                    className={`p-1.5 rounded ${imgFlipped ? 'bg-[var(--accent)] text-white' : 'hover:bg-white/15'}`}
-                  >
-                    <FlipHorizontal2 className="w-3.5 h-3.5" />
-                  </button>
+                  {isSingleImageStage && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setActiveFitMode(activeFitMode === 'actual' ? 'fit' : 'actual')}
+                        aria-label="Actual size"
+                        aria-pressed={activeFitMode === 'actual'}
+                        title="Actual size (1:1)"
+                        className={`px-1.5 py-1 rounded font-mono-tabular text-[11px] ${
+                          activeFitMode === 'actual' ? 'bg-[var(--accent)] text-white' : 'hover:bg-white/15'
+                        }`}
+                      >
+                        1:1
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImgRotation((r) => (r + 90) % 360)}
+                        aria-label="Rotate 90 degrees"
+                        title="Rotate"
+                        className="p-1.5 rounded hover:bg-white/15"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImgFlipped((f) => !f)}
+                        aria-label="Flip horizontally"
+                        title="Flip"
+                        className={`p-1.5 rounded ${imgFlipped ? 'bg-[var(--accent)] text-white' : 'hover:bg-white/15'}`}
+                      >
+                        <FlipHorizontal2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
 

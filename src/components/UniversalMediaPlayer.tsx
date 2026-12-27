@@ -157,6 +157,32 @@ export function UniversalMediaPlayer({
     side: 'center',
   });
   const lastClickToggledPlayRef = useRef(false);
+  const mountedRef = useRef(true);
+  const shouldPlayRef = useRef(false);
+
+  // Force-release native video & audio decoders on unmount (prevents zombie background audio on Android WebView)
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      shouldPlayRef.current = false;
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      for (const el of [videoRef.current, audioRef.current]) {
+        if (!el) continue;
+        try {
+          el.pause();
+          el.muted = true;
+          el.removeAttribute('src');
+          el.load();
+        } catch {
+          // ignore cleanup errors on detached media elements
+        }
+      }
+    };
+  }, []);
 
   const activeQuality: MediaQuality = settings.mediaQuality || 'max';
   const qualityTargetMp4 = resolveVideoMp4ForQuality(video, activeQuality);
@@ -771,6 +797,12 @@ export function UniversalMediaPlayer({
 
     try {
       await vEl.play();
+      if (!mountedRef.current || !shouldPlayRef.current || !vEl.isConnected) {
+        vEl.pause();
+        vEl.muted = true;
+        audioRef.current?.pause();
+        return;
+      }
       setPlaying(true);
       if (wantsSound) {
         setMuted(false);
@@ -782,6 +814,10 @@ export function UniversalMediaPlayer({
         audioRef.current.volume = out(volume);
         try {
           await audioRef.current.play();
+          if (!mountedRef.current || !shouldPlayRef.current || !audioRef.current.isConnected) {
+            audioRef.current.pause();
+            audioRef.current.muted = true;
+          }
         } catch {
           setAutoplayAudioBlocked(true);
         }
@@ -852,8 +888,11 @@ export function UniversalMediaPlayer({
           hls.startLevel = cfg.startLevel;
           hls.nextLevel = cfg.targetLevel;
         }
-        const backgroundPaused = !isFullscreen && Boolean(reelContext);
-        if (isActiveWinner && !backgroundPaused && !userPaused && (settings.autoplayVideos || isFullscreen)) {
+        if (!mountedRef.current) return;
+        const backgroundPaused =
+          !isFullscreen && (priority ? Boolean(reelContext) : Boolean(reelContext) || Boolean(activeCommentsPost));
+        if (isActiveWinner && !backgroundPaused && !userPaused && (settings.autoplayVideos || isFullscreen || priority)) {
+          shouldPlayRef.current = true;
           attemptPlay();
         }
       });
@@ -893,6 +932,7 @@ export function UniversalMediaPlayer({
       !backgroundPaused &&
       !userPaused &&
       (settings.autoplayVideos || isFullscreen || priority);
+    shouldPlayRef.current = shouldPlay;
 
     if (shouldPlay) {
       attemptPlay();

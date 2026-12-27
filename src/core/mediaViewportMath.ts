@@ -1,9 +1,10 @@
 import type { ImageFitMode } from '../components/ZoomableImageStage';
 
 export type ViewportWheelAction =
-  | { kind: 'zoom'; factor: number }
+  | { kind: 'zoom'; factor: number; stepDelta?: number }
   | { kind: 'scroll'; dx: number; dy: number }
   | { kind: 'pan'; dx: number; dy: number }
+  | { kind: 'slide'; dir: 'prev' | 'next' }
   | { kind: 'passthrough' };
 
 export function normalizeWheelDelta(delta: number, deltaMode: number): number {
@@ -25,15 +26,33 @@ export interface ViewportWheelParams {
   canScrollX: boolean;
   canScrollY: boolean;
   scale: number;
+  /** True while holding middle mouse button: any wheel notch zooms by 5% without Chrome conflict. */
+  middleHeld?: boolean;
+  /** Cross-axis one-handed wheel zoom: side wheel zooms in fit-width, main wheel zooms in fit-height/fit. */
+  oneHandedWheelZoom?: boolean;
+  /** True when horizontal thumb wheel / wheel tilt can step gallery slides (carousel mode at 1x). */
+  canSlideHorizontally?: boolean;
+}
+
+function stepZoomAction(delta: number): ViewportWheelAction {
+  if (delta === 0) return { kind: 'passthrough' };
+  const dir = delta < 0 ? 1 : -1;
+  return { kind: 'zoom', factor: dir > 0 ? 1.05 : 1 / 1.05, stepDelta: dir * 0.05 };
 }
 
 /**
- * Resolves mouse wheel, Keychron M6 side thumb wheel, Shift+wheel, trackpad 2-finger scroll,
- * and Ctrl+wheel / trackpad 2-finger pinch without conflicts across images, videos, and galleries.
+ * Resolves mouse wheel, Keychron M6 side thumb wheel, middle-hold+wheel, Shift+wheel,
+ * trackpad 2-finger scroll, and Ctrl+wheel / trackpad 2-finger pinch without conflicts.
  */
 export function resolveViewportWheelAction(params: ViewportWheelParams): ViewportWheelAction {
   const rawHx = normalizeWheelDelta(params.deltaX, params.deltaMode);
   const rawVy = normalizeWheelDelta(params.deltaY, params.deltaMode);
+
+  // Middle-button hold + any scroll wheel: universal 5% step zoom in every mode
+  if (params.middleHeld) {
+    const primary = Math.abs(rawVy) >= Math.abs(rawHx) ? rawVy : rawHx;
+    return stepZoomAction(primary);
+  }
 
   // Ctrl+wheel (or Cmd+wheel / browser trackpad pinch which sets ctrlKey=true) zooms cleanly.
   // Supports both vertical middle wheel and horizontal thumb wheel (fallback when deltaY === 0).
@@ -48,6 +67,41 @@ export function resolveViewportWheelAction(params: ViewportWheelParams): Viewpor
   // Shift + vertical wheel acts as horizontal scroll/pan everywhere (standard desktop convention)
   const hx = rawHx !== 0 ? rawHx : params.shiftKey ? rawVy : 0;
   const vy = params.shiftKey && rawHx === 0 ? 0 : rawVy;
+
+  // One-handed cross-axis wheel zoom (Keychron M6 side wheel + main wheel)
+  if (params.oneHandedWheelZoom) {
+    if (params.scrollable && params.scrollAxis === 'y') {
+      // Fit-width / vertical strip: main wheel scrolls vertically, side wheel zooms 5%
+      if (hx !== 0 && Math.abs(hx) >= Math.abs(vy)) {
+        return stepZoomAction(hx);
+      }
+      if (vy !== 0 && params.canScrollY) {
+        return { kind: 'scroll', dx: 0, dy: vy };
+      }
+      return { kind: 'passthrough' };
+    }
+    if (params.scrollable && params.scrollAxis === 'x') {
+      // Fit-height / horizontal strip: side wheel pans horizontally, main wheel zooms 5%
+      if (vy !== 0 && Math.abs(vy) >= Math.abs(hx)) {
+        return stepZoomAction(vy);
+      }
+      if (hx !== 0 && params.canScrollX) {
+        return { kind: 'scroll', dx: hx, dy: 0 };
+      }
+      return { kind: 'passthrough' };
+    }
+    if (!params.scrollable) {
+      // Fit-screen mode: side wheel switches carousel slides (when at 1x) or pans; main wheel zooms 5%
+      if (hx !== 0 && Math.abs(hx) > Math.abs(vy)) {
+        if (params.scale <= 1.02 && params.canSlideHorizontally) {
+          return { kind: 'slide', dir: hx > 0 ? 'next' : 'prev' };
+        }
+        if (params.scale > 1.02) return { kind: 'pan', dx: -hx, dy: 0 };
+      }
+      if (vy !== 0) return stepZoomAction(vy);
+      return { kind: 'passthrough' };
+    }
+  }
 
   if (params.scrollable) {
     if (!params.canScrollX && !params.canScrollY) {
@@ -74,6 +128,11 @@ export function resolveViewportWheelAction(params: ViewportWheelParams): Viewpor
       return { kind: 'scroll', dx: hx, dy: vy };
     }
     return { kind: 'passthrough' };
+  }
+
+  // Non-scrollable carousel mode at 1x: side thumb wheel / middle-wheel tilt steps slides left & right
+  if (params.scale <= 1.02 && params.canSlideHorizontally && hx !== 0 && Math.abs(hx) > Math.abs(vy)) {
+    return { kind: 'slide', dir: hx > 0 ? 'next' : 'prev' };
   }
 
   // Non-scrollable fit mode when zoomed in: wheel & side thumb wheel pan cleanly in both directions.

@@ -1441,6 +1441,21 @@ export function SettingsView() {
               <option value="off">Off (browser back/forward)</option>
             </select>
           </label>
+          <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--border-subtle)' }}>
+            <span style={{ color: 'var(--text-primary)' }}>
+              One-handed wheel zoom in Fullscreen
+              <span className="block text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                Side wheel zooms in Fit Width, main wheel zooms in Fit Height/Fit. Middle-hold + wheel always zooms.
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              data-testid="setting-reel-wheel-zoom"
+              checked={settings.reelWheelZoom}
+              onChange={(e) => updateSettings({ reelWheelZoom: e.target.checked })}
+              className="accent-[var(--accent)] shrink-0"
+            />
+          </label>
           <label className="flex items-center justify-between p-2.5 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--border-subtle)' }}>
             <span style={{ color: 'var(--text-primary)' }}>Video A–B segment loop button</span>
             <input

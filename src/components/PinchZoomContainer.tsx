@@ -32,9 +32,12 @@ interface PinchZoomContainerProps {
   resetKey?: string | number;
   /** Incrementing this forces a clean reset back to 1x zoom (even when carryRef is set). */
   zoomResetNonce?: number;
+  /** Stepped zoom command (e.g. +0.05 / -0.05 from toolbar buttons). */
+  zoomStepSignal?: { delta: number; nonce: number } | null;
   /** Keeps the zoom level when resetKey changes, instead of going back to 1x. */
   carryRef?: React.RefObject<CarriedZoom>;
   onSwipePastEdge?: (edge: SwipeEdge) => void;
+  minScale?: number;
   maxScale?: number;
   scrollable?: boolean;
   /** Axis preference when scrollable: 'y' = fit-width, 'x' = fit-height, 'both' = 1:1 / free pan. */
@@ -42,6 +45,14 @@ interface PinchZoomContainerProps {
   /** Whether fit-height ('x') should start centered horizontally (true for single image/video, false for horizontal strips). */
   centerHorizontalOnLoad?: boolean;
   doubleTapScale?: number;
+  /** Cross-axis one-handed wheel zoom (side wheel zooms in fit-width, main wheel zooms in fit-height/fit). */
+  oneHandedWheelZoom?: boolean;
+  /** Called when horizontal side wheel / tilt steps slides in carousel mode. */
+  onHorizontalWheelStep?: (dir: 'prev' | 'next') => void;
+  /** Called on a short middle mouse click (without scroll/drag). Suppresses Chrome autoscroll. */
+  onMiddleClick?: () => void;
+  /** Optional double-click override (e.g. enter browser fullscreen & hide UI). */
+  onDoubleClickStage?: () => void;
   className?: string;
   onTap?: (e: React.MouseEvent<HTMLDivElement>) => void;
   onZoomChange?: (status: PinchZoomStatus) => void;
@@ -51,13 +62,19 @@ export function PinchZoomContainer({
   children,
   resetKey,
   zoomResetNonce = 0,
+  zoomStepSignal = null,
   carryRef,
   onSwipePastEdge,
+  minScale = 1,
   maxScale = 5,
   scrollable = false,
   scrollAxis = 'both',
   centerHorizontalOnLoad = true,
   doubleTapScale = 2.4,
+  oneHandedWheelZoom = false,
+  onHorizontalWheelStep,
+  onMiddleClick,
+  onDoubleClickStage,
   className = '',
   onTap,
   onZoomChange,
@@ -120,6 +137,9 @@ export function PinchZoomContainer({
   const lastTapTimeRef = useRef(0);
   const singleTapTimerRef = useRef<number | null>(null);
   const safariGestureStartScaleRef = useRef<number | null>(null);
+  const middleHeldRef = useRef(false);
+  const middleUsedRef = useRef(false);
+  const lastWheelSlideAtRef = useRef(0);
 
   const emitStatus = useCallback(
     (s: number, isPinching: boolean, lastPinchEndMs: number) => {
@@ -136,7 +156,10 @@ export function PinchZoomContainer({
   const reset = useCallback(
     (forceOne = false) => {
       const carried = !forceOne ? carryRef?.current : undefined;
-      const nextScale = carried && carried.scale > 1.02 ? Math.min(maxScale, carried.scale) : 1;
+      const nextScale =
+        carried && Math.abs(carried.scale - 1) > 0.01
+          ? Math.max(minScale, Math.min(maxScale, carried.scale))
+          : 1;
       const nextX = nextScale > 1 ? carried?.x || 0 : 0;
       if (forceOne && carryRef) {
         carryRef.current = { scale: 1, x: 0 };
@@ -151,7 +174,7 @@ export function PinchZoomContainer({
       stateRef.current = { scale: nextScale, x: nextX, y: 0, isPinching: false, lastPinchEndMs: 0 };
       onZoomChange?.({ scale: nextScale, isPinching: false, blockSwipe: nextScale > 1.02 });
     },
-    [onZoomChange, carryRef, maxScale],
+    [onZoomChange, carryRef, minScale, maxScale],
   );
 
   useEffect(() => {
@@ -234,7 +257,8 @@ export function PinchZoomContainer({
         rect && nextScale > 1.01
           ? clampPan(nextX, nextY, nextScale, rect.width, rect.height)
           : { x: 0, y: 0 };
-      const finalScale = nextScale <= 1.01 ? 1 : Number(Math.min(maxScale, nextScale).toFixed(3));
+      const bounded = Math.max(minScale, Math.min(maxScale, nextScale));
+      const finalScale = Math.abs(bounded - 1) <= 0.01 ? 1 : Number(bounded.toFixed(3));
       const endMs = lastPinchEndMs ?? stateRef.current.lastPinchEndMs;
       stateRef.current = {
         scale: finalScale,
@@ -248,7 +272,7 @@ export function PinchZoomContainer({
       if (carryRef) carryRef.current = { scale: finalScale, x: clamped.x };
       emitStatus(finalScale, isPinching, endMs);
     },
-    [maxScale, emitStatus, carryRef],
+    [minScale, maxScale, emitStatus, carryRef],
   );
 
   /**
@@ -262,7 +286,8 @@ export function PinchZoomContainer({
       const content = contentRef.current;
       if (!el || !content) return;
       alignTopRef.current = false;
-      const finalScale = nextScale <= 1.01 ? 1 : Number(Math.min(maxScale, nextScale).toFixed(3));
+      const bounded = Math.max(minScale, Math.min(maxScale, nextScale));
+      const finalScale = Math.abs(bounded - 1) <= 0.01 ? 1 : Number(bounded.toFixed(3));
       const rect = el.getBoundingClientRect();
       const fx = focal.x - rect.left;
       const fy = focal.y - rect.top;
@@ -294,8 +319,28 @@ export function PinchZoomContainer({
       }
       emitStatus(finalScale, isPinching, endMs);
     },
-    [maxScale, emitStatus, carryRef, scrollAxis],
+    [minScale, maxScale, emitStatus, carryRef, scrollAxis],
   );
+
+  // Respond to toolbar +/- 5% zoom buttons
+  useEffect(() => {
+    if (!zoomStepSignal || zoomStepSignal.nonce === 0) return;
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const nextScale = Math.round((stateRef.current.scale + zoomStepSignal.delta) * 100) / 100;
+    if (scrollable) {
+      applyScrollZoom(nextScale, { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, false);
+    } else {
+      const clampedNext = Math.max(minScale, Math.min(maxScale, nextScale));
+      if (clampedNext <= 1.01 && minScale >= 1) {
+        applyTransform(1, 0, 0, false);
+      } else {
+        const ratio = clampedNext / Math.max(0.01, stateRef.current.scale);
+        applyTransform(clampedNext, stateRef.current.x * ratio, stateRef.current.y * ratio, false);
+      }
+    }
+  }, [zoomStepSignal?.nonce, zoomStepSignal?.delta, scrollable, minScale, maxScale, applyScrollZoom, applyTransform]);
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
@@ -529,19 +574,27 @@ export function PinchZoomContainer({
         canScrollX,
         canScrollY,
         scale: stateRef.current.scale,
+        middleHeld: middleHeldRef.current,
+        oneHandedWheelZoom,
+        canSlideHorizontally: Boolean(onHorizontalWheelStep),
       });
 
       if (action.kind === 'zoom') {
         e.preventDefault();
         e.stopPropagation();
-        const nextScale = Math.max(1, Math.min(maxScale, stateRef.current.scale * action.factor));
+        if (middleHeldRef.current) middleUsedRef.current = true;
+        const rawNext =
+          typeof action.stepDelta === 'number'
+            ? Math.round((stateRef.current.scale + action.stepDelta) * 100) / 100
+            : stateRef.current.scale * action.factor;
+        const nextScale = Math.max(minScale, Math.min(maxScale, rawNext));
         if (scrollable) {
           applyScrollZoom(nextScale, { x: e.clientX, y: e.clientY }, false);
           return;
         }
         const rect = el.getBoundingClientRect();
         const prevScale = stateRef.current.scale;
-        if (nextScale <= 1.01) {
+        if (nextScale <= 1.01 && minScale >= 1) {
           applyTransform(1, 0, 0, false);
           return;
         }
@@ -554,6 +607,17 @@ export function PinchZoomContainer({
           focalY - (focalY - stateRef.current.y) * ratio,
           false,
         );
+        return;
+      }
+
+      if (action.kind === 'slide' && onHorizontalWheelStep) {
+        e.preventDefault();
+        e.stopPropagation();
+        const now = Date.now();
+        if (now - lastWheelSlideAtRef.current >= 220) {
+          lastWheelSlideAtRef.current = now;
+          onHorizontalWheelStep(action.dir);
+        }
         return;
       }
 
@@ -622,7 +686,7 @@ export function PinchZoomContainer({
       el.removeEventListener('gesturechange', onGestureChange as EventListener);
       el.removeEventListener('gestureend', onGestureEnd as EventListener);
     };
-  }, [maxScale, scrollable, scrollAxis, applyScrollZoom, applyTransform, emitStatus]);
+  }, [minScale, maxScale, scrollable, scrollAxis, oneHandedWheelZoom, onHorizontalWheelStep, applyScrollZoom, applyTransform, emitStatus]);
 
   // Window-level mousemove/mouseup tracking so left-click drag pans smoothly past container edges
   useEffect(() => {
@@ -642,7 +706,16 @@ export function PinchZoomContainer({
         applyTransform(stateRef.current.scale, drag.x + dx, drag.y + dy, false);
       }
     };
-    const onWinUp = () => {
+    const onWinUp = (e: MouseEvent) => {
+      if (e.button === 1 && middleHeldRef.current) {
+        const wasUsed = middleUsedRef.current;
+        middleHeldRef.current = false;
+        middleUsedRef.current = false;
+        if (!wasUsed && onMiddleClick) {
+          e.preventDefault();
+          onMiddleClick();
+        }
+      }
       const drag = mousePanRef.current;
       if (!drag) return;
       if (drag.moved) {
@@ -658,14 +731,21 @@ export function PinchZoomContainer({
       window.removeEventListener('mousemove', onWinMove);
       window.removeEventListener('mouseup', onWinUp);
     };
-  }, [applyTransform]);
+  }, [applyTransform, onMiddleClick]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, a, input, textarea, select, [data-testid="video-controls-overlay"]')) {
       return;
     }
+    // Middle mouse button: suppress Chrome autoscroll; hold+wheel zooms 5%, short click runs onMiddleClick
+    if (e.button === 1) {
+      e.preventDefault();
+      middleHeldRef.current = true;
+      middleUsedRef.current = false;
+      return;
+    }
+    if (e.button !== 0) return;
     const el = containerRef.current;
     if (scrollable && el) {
       const canPan = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
@@ -720,11 +800,15 @@ export function PinchZoomContainer({
     }
 
     const now = Date.now();
-    if (doubleTapScale > 1 && now - lastTapTimeRef.current < 260) {
+    if ((onDoubleClickStage || doubleTapScale > 1) && now - lastTapTimeRef.current < 260) {
       lastTapTimeRef.current = 0;
       if (singleTapTimerRef.current) {
         window.clearTimeout(singleTapTimerRef.current);
         singleTapTimerRef.current = null;
+      }
+      if (onDoubleClickStage) {
+        onDoubleClickStage();
+        return;
       }
       if (scrollable) {
         const next = stateRef.current.scale > 1.05 ? 1 : doubleTapScale;
@@ -751,7 +835,7 @@ export function PinchZoomContainer({
 
     lastTapTimeRef.current = now;
     if (onTap) {
-      if (doubleTapScale <= 1) {
+      if (!onDoubleClickStage && doubleTapScale <= 1) {
         onTap(e);
         return;
       }

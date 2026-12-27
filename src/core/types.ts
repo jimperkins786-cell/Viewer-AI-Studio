@@ -447,6 +447,8 @@ export interface ViewerSettings {
   reelBarMode: ReelBarMode;
   reelMouseReveal: ReelMouseReveal;
   reelSideButtons: ReelSideButtons;
+  /** Cross-axis scroll wheel zoom in fullscreen (side wheel zooms in Fit Width, main wheel zooms in Fit Height). */
+  reelWheelZoom: boolean;
   enableSwipePostActions: boolean;
   swipeRightAction: PostSwipeAction;
   swipeLeftAction: PostSwipeAction;
@@ -584,6 +586,7 @@ export const DEFAULT_SETTINGS: ViewerSettings = {
   reelBarMode: 'frame',
   reelMouseReveal: 'move',
   reelSideButtons: 'forward-next',
+  reelWheelZoom: false,
   enableSwipePostActions: true,
   swipeRightAction: 'upvote',
   swipeLeftAction: 'save',
