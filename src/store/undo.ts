@@ -370,6 +370,40 @@ export function installUndo({ store, capturePosition, scrollTo, persist }: UndoD
     };
   });
 
+  wrap('loadWeightSet', (before, after, [id]) => {
+    const setObj = before.weightSets.find((s) => s.id === id);
+    if (!setObj) return null;
+    const prevWeights = before.weightsBySub;
+    const nextWeights = after.weightsBySub;
+    if (prevWeights === nextWeights) return null;
+    return {
+      label: `Load weights "${setObj.name}"`,
+      undo: () => {
+        store.setState({ weightsBySub: prevWeights, lockedOrderIds: [] });
+        persist();
+      },
+      redo: () => {
+        store.setState({ weightsBySub: nextWeights, lockedOrderIds: [] });
+        persist();
+      },
+    };
+  });
+  wrap('resetAllWeights', (before, after) => {
+    if (before.weightsBySub === after.weightsBySub) return null;
+    const prevWeights = before.weightsBySub;
+    return {
+      label: 'Reset all weights',
+      undo: () => {
+        store.setState({ weightsBySub: prevWeights, lockedOrderIds: [] });
+        persist();
+      },
+      redo: () => {
+        store.setState({ weightsBySub: {}, lockedOrderIds: [] });
+        persist();
+      },
+    };
+  });
+
   const putFeed = (feed: FeedConfig, index: number) => {
     const feeds = get().feeds.filter((f) => f.id !== feed.id);
     feeds.splice(index, 0, feed);

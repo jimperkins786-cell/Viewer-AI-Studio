@@ -124,6 +124,13 @@ export interface SubredditSortPref {
   timeWindow: TimeWindow;
 }
 
+export interface WeightSet {
+  id: string;
+  name: string;
+  weights: Record<string, number>;
+  updatedAt?: number;
+}
+
 export type MediaKind =
   | 'image'
   | 'gallery'

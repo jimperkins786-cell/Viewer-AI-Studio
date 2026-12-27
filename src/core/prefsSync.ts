@@ -9,6 +9,7 @@ import {
   type SubredditSortPref,
   type UserTagEntry,
   type ViewerSettings,
+  type WeightSet,
   type WorkspaceId,
 } from './types';
 
@@ -70,6 +71,7 @@ const NAMESPACES = [
   'mkw',
   'mdom',
   'weight',
+  'wset',
   'feed',
   'folder',
   'member',
@@ -123,6 +125,7 @@ const LIST_SETTINGS: Record<string, SyncNamespace> = {
 const FINGERPRINTED: ReadonlySet<SyncNamespace> = new Set<SyncNamespace>([
   'set',
   'weight',
+  'wset',
   'feed',
   'folder',
   'preset',
@@ -280,6 +283,7 @@ type Entries = Map<string, Entry>;
 export interface PrefsValues {
   settings: Record<string, unknown>;
   weightsBySub: Record<string, number>;
+  weightSets?: WeightSet[];
   feeds: FeedConfig[];
   readPostIds: Iterable<string>;
   searchHistory: Array<SearchHistoryEntry | string>;
@@ -374,6 +378,15 @@ function collectNamespace(ns: SyncNamespace, p: Partial<PrefsValues>): Namespace
       return done(listEntries(asArray(p.settings?.mutedDomains), false));
     case 'weight':
       return done(mapEntries(p.weightsBySub));
+    case 'wset': {
+      const out: Entries = new Map();
+      for (const s of asArray(p.weightSets) as WeightSet[]) {
+        if (!s?.id) continue;
+        const { id: _id, ...rest } = s;
+        out.set(String(s.id), { v: dropUndefined(rest) });
+      }
+      return done(out);
+    }
     case 'feed': {
       const out: Entries = new Map();
       for (const f of asArray(p.feeds) as FeedConfig[]) {
@@ -630,6 +643,7 @@ export function decodePrefs(payload: PersistedPrefsPayload | Record<string, unkn
   const values: Partial<PrefsValues> = {
     settings,
     weightsBySub: p.weightsBySub,
+    weightSets: asArray(p.weightSets) as WeightSet[],
     feeds: asArray(p.customFeeds).map((f) => ({ ...(f as FeedConfig), kind: 'custom' as const })),
     readPostIds: asArray(p.readPostIds) as string[],
     searchHistory: asArray(p.searchHistory) as SearchHistoryEntry[],
@@ -738,6 +752,8 @@ function hasListFor(ns: SyncNamespace, p: Record<string, unknown>, settings: Rec
       return Array.isArray(p.mutedUsers);
     case 'tag':
       return isRecord(p.userTags);
+    case 'wset':
+      return Array.isArray(p.weightSets);
     default:
       return false;
   }
@@ -852,6 +868,13 @@ const buildFeeds = (r: PrefsReplica, ids: string[]): FeedConfig[] =>
 const buildPresets = (r: PrefsReplica, ids: string[]): FilterPreset[] =>
   ids.map((id) => ({ ...(r.regs.preset.get(id)!.v as FilterPreset), id }));
 
+function buildWeightSets(r: PrefsReplica): WeightSet[] {
+  return Array.from(r.regs.wset)
+    .filter(([, reg]) => reg.v !== undefined)
+    .sort(([a], [b]) => (createdFromId(a) - createdFromId(b)) || (a < b ? -1 : a > b ? 1 : 0))
+    .map(([id, reg]) => ({ ...(reg.v as WeightSet), id }));
+}
+
 /**
  * Writes the replica as a document that every app version can read. What does not fit the normal fields
  * goes into the metadata string: nothing the user made is dropped, only the oldest entries of the
@@ -947,6 +970,10 @@ export function encodePrefs(replica: PrefsReplica, caps: PrefsCaps, now = Date.n
   for (const { key, reg } of liveNewestFirst(r, 'visit').slice(0, caps.visits)) visits[key] = reg.v as number;
   payload.creatorVisits = visits;
 
+  const weightSets = buildWeightSets(r);
+  for (const s of weightSets) mark('wset', s.id, r.regs.wset.get(s.id)!);
+  if (weightSets.length > 0) payload.weightSets = weightSets;
+
   for (const { key, reg } of liveNewestFirst(r, 'device').slice(0, 12)) stash('device', key, reg);
   for (const [key, reg] of r.regs.order) if (reg.v !== undefined) stash('order', key, reg);
 
@@ -978,10 +1005,18 @@ export function encodePrefs(replica: PrefsReplica, caps: PrefsCaps, now = Date.n
  * purpose: Firestore indexes every map entry separately and refuses documents with over 40,000 of them.
  */
 export function packForCloud(payload: PersistedPrefsPayload): PersistedPrefsPayload {
-  const { creatorVisits, syncMeta, ...rest } = payload;
+  const { creatorVisits, weightSets, syncMeta, ...rest } = payload;
   const wire = parseMeta(syncMeta) || { v: 1 as const, n: {} };
   if (creatorVisits && Object.keys(creatorVisits).length > 0) {
     wire.n.visit = { ...(wire.n.visit || {}), x: creatorVisits };
+  }
+  if (weightSets && weightSets.length > 0) {
+    const x: Record<string, unknown> = {};
+    for (const s of weightSets) {
+      const { id, ...val } = s;
+      if (id) x[id] = val;
+    }
+    if (Object.keys(x).length > 0) wire.n.wset = { ...(wire.n.wset || {}), x };
   }
   return { ...rest, settings: { ...rest.settings, [SYNC_META_SETTING_KEY]: canonicalJson(wire) } };
 }
@@ -1009,6 +1044,7 @@ export function samePrefs(a: PersistedPrefsPayload, b: PersistedPrefsPayload): b
 export interface PrefsPatch {
   settings?: Record<string, unknown>;
   weightsBySub?: Record<string, number>;
+  weightSets?: WeightSet[];
   customFeeds?: FeedConfig[];
   readPostIds?: string[];
   searchHistory?: SearchHistoryEntry[];
@@ -1036,6 +1072,7 @@ const SOURCE_FIELD: Record<Exclude<SyncNamespace, 'device' | 'order'>, keyof Pre
   mkw: 'settings',
   mdom: 'settings',
   weight: 'weightsBySub',
+  wset: 'weightSets',
   feed: 'feeds',
   folder: 'savedFolders',
   member: 'savedFolders',
@@ -1206,7 +1243,10 @@ export class PrefsTracker {
       return;
     }
     const t = stampOnce();
-    if (gone.length === live && ((ns === 'search' && live > 1) || (ns === 'read' && live > 20))) {
+    if (
+      gone.length === live &&
+      ((ns === 'search' && live > 1) || (ns === 'read' && live > 20) || (ns === 'weight' && live > MAX_TOMBSTONES))
+    ) {
       regs.clear();
       this.replica.clearedAt[ns] = t;
     } else {
@@ -1271,6 +1311,7 @@ export class PrefsTracker {
     const adopted = this.adoptDeviceSettings();
     if (adopted) patch.settings = { ...(patch.settings || {}), ...adopted };
     if (differs('weight')) patch.weightsBySub = rec('weight');
+    if (differs('wset')) patch.weightSets = buildWeightSets(merged);
     if (differs('feed') || orderMoved) patch.customFeeds = buildFeeds(merged, resolvedOrder(merged, 'feed'));
     if (differs('folder') || differs('member') || orderMoved) {
       patch.savedFolders = buildFolders(merged, resolvedOrder(merged, 'folder'));

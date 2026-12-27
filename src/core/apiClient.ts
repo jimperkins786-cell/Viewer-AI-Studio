@@ -18,6 +18,7 @@ import type {
   UserProfile,
   UserSearchResult,
   UserTagEntry,
+  WeightSet,
   WorkspaceId,
 } from './types';
 import type { ActivityStatsLedger } from './activityStats';
@@ -118,6 +119,7 @@ export interface PersistedPrefsPayload {
   workspaceFeedIds?: Record<WorkspaceId, string>;
   /** Lowercase username -> when their profile or feed was last opened. */
   creatorVisits?: Record<string, number>;
+  weightSets?: WeightSet[];
   /** Change times and deletions, see prefsSync.ts. */
   syncMeta?: string;
   updatedAt: number;

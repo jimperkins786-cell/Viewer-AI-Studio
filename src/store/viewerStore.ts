@@ -198,6 +198,7 @@ import {
   type RedditPost,
   type SavedFolder,
   type SmartFolderRule,
+  type WeightSet,
   type SortMode,
   type SubredditAbout,
   type SubredditBalance,
@@ -679,6 +680,7 @@ export interface CommandSearchPreset {
 
 interface StoredLocalPrefs {
   weightsBySub: Record<string, number>;
+  weightSets?: WeightSet[];
   customFeeds: FeedConfig[];
   activeFeedId: string;
   readPostIds: string[];
@@ -723,6 +725,7 @@ function prefsValuesOf(state: ViewerStoreState): PrefsValues {
   return {
     settings: state.settings as unknown as Record<string, unknown>,
     weightsBySub: state.weightsBySub,
+    weightSets: state.weightSets,
     feeds: state.feeds,
     readPostIds: state.readPostIds,
     searchHistory: state.searchHistory,
@@ -769,6 +772,7 @@ function mergeRemotePrefsIntoState(
     }
   }
   if (patch.weightsBySub) next.weightsBySub = patch.weightsBySub;
+  if (patch.weightSets) next.weightSets = patch.weightSets;
   if (patch.readPostIds) {
     // Additive union: Firestore's 1,500 cap must NEVER erase older local read history
     const combined = Array.from(new Set([...state.readPostIds, ...patch.readPostIds]));
@@ -1310,7 +1314,13 @@ const initialSettings: ViewerSettings = {
 };
 const initialResolvedSort = resolveDefaultSort(feedSortScope(initialActiveFeedId), initialSettings);
 
-const initialKnownFeeds = decodePrefs(initialLocal as Record<string, unknown>).regs.feed;
+const initialKnownReplica = decodePrefs(initialLocal as Record<string, unknown>);
+const initialKnownFeeds = initialKnownReplica.regs.feed;
+const initialWeightSets: WeightSet[] = Array.isArray(initialLocal.weightSets)
+  ? initialLocal.weightSets
+  : Array.from(initialKnownReplica.regs.wset)
+      .filter(([, reg]) => reg.v !== undefined)
+      .map(([id, reg]) => ({ ...(reg.v as WeightSet), id }));
 const initialFeeds: FeedConfig[] =
   initialLocal.customFeeds && initialLocal.customFeeds.length > 0
     ? initialLocal.customFeeds
@@ -1321,6 +1331,7 @@ const prefsTracker = new PrefsTracker(
   {
     settings: initialSettings as unknown as Record<string, unknown>,
     weightsBySub: initialLocal.weightsBySub || {},
+    weightSets: initialWeightSets,
     feeds: initialFeeds,
     readPostIds: initialLocal.readPostIds || [],
     searchHistory: initialSearchHistory,
@@ -1517,6 +1528,7 @@ export interface ViewerStoreState {
 
   // Lightweight persisted prefs
   weightsBySub: Record<string, number>;
+  weightSets: WeightSet[];
   historicalMedians: Record<string, number>;
   readPostIds: Set<string>;
   searchHistory: SearchHistoryEntry[];
@@ -1767,6 +1779,12 @@ export interface ViewerStoreState {
 
   // Feeds & Weights management
   setSubWeight: (sub: string, weight: number) => void;
+  saveWeightSet: (name: string) => WeightSet | null;
+  loadWeightSet: (setId: string) => void;
+  renameWeightSet: (setId: string, name: string) => void;
+  overwriteWeightSet: (setId: string) => void;
+  deleteWeightSet: (setId: string) => void;
+  resetAllWeights: () => void;
   createCustomFeed: (name: string, subreddits: string[], description?: string) => FeedConfig;
   updateFeed: (feedId: string, patch: Partial<Pick<FeedConfig, 'name' | 'subreddits' | 'description' | 'visibility'>>) => void;
   deleteCustomFeed: (feedId: string) => void;
@@ -2793,6 +2811,7 @@ const store = create<ViewerStoreState>((set, get) => ({
   historyArchive: emptyHistoryArchive(),
 
   weightsBySub: initialLocal.weightsBySub || {},
+  weightSets: initialWeightSets,
   // Clean V2 solo-only medians (drops legacy grouped-fetch medians that were inflated 1.45x-4x)
   historicalMedians: initialDurable.historicalMediansV2 || {},
   readPostIds: new Set<string>([
@@ -5842,6 +5861,88 @@ const store = create<ViewerStoreState>((set, get) => ({
     persistLightweightPrefs(get());
   },
 
+  saveWeightSet: (name) => {
+    const trimmed = name.trim().slice(0, 80);
+    if (!trimmed) return null;
+    const weights: Record<string, number> = {};
+    for (const [sub, raw] of Object.entries(get().weightsBySub)) {
+      const key = normalizeSubKey(sub);
+      const w = clampWeight(raw);
+      if (key && w !== 1) weights[key] = w;
+    }
+    const created: WeightSet = {
+      id: `wset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: trimmed,
+      weights,
+      updatedAt: Date.now(),
+    };
+    set((state) => ({ weightSets: [...state.weightSets, created] }));
+    persistLightweightPrefs(get());
+    get().pushToast({ message: `Saved weight set "${trimmed}".`, tone: 'success' });
+    return created;
+  },
+
+  loadWeightSet: (setId) => {
+    const target = get().weightSets.find((s) => s.id === setId);
+    if (!target) return;
+    const weights: Record<string, number> = {};
+    for (const [sub, raw] of Object.entries(target.weights || {})) {
+      const key = normalizeSubKey(sub);
+      const w = clampWeight(raw);
+      if (key && w !== 1) weights[key] = w;
+    }
+    set({ weightsBySub: weights, lockedOrderIds: [] });
+    persistLightweightPrefs(get());
+    get().pushToast({ message: `Loaded weight set "${target.name}".`, tone: 'success' });
+  },
+
+  renameWeightSet: (setId, name) => {
+    const trimmed = name.trim().slice(0, 80);
+    if (!trimmed) return;
+    set((state) => ({
+      weightSets: state.weightSets.map((s) =>
+        s.id === setId ? { ...s, name: trimmed, updatedAt: Date.now() } : s,
+      ),
+    }));
+    persistLightweightPrefs(get());
+  },
+
+  overwriteWeightSet: (setId) => {
+    const target = get().weightSets.find((s) => s.id === setId);
+    if (!target) return;
+    const weights: Record<string, number> = {};
+    for (const [sub, raw] of Object.entries(get().weightsBySub)) {
+      const key = normalizeSubKey(sub);
+      const w = clampWeight(raw);
+      if (key && w !== 1) weights[key] = w;
+    }
+    set((state) => ({
+      weightSets: state.weightSets.map((s) =>
+        s.id === setId ? { ...s, weights, updatedAt: Date.now() } : s,
+      ),
+    }));
+    persistLightweightPrefs(get());
+    get().pushToast({ message: `Updated weight set "${target.name}".`, tone: 'success' });
+  },
+
+  deleteWeightSet: (setId) => {
+    const target = get().weightSets.find((s) => s.id === setId);
+    if (!target) return;
+    set((state) => ({
+      weightSets: state.weightSets.filter((s) => s.id !== setId),
+    }));
+    persistLightweightPrefs(get());
+    get().pushToast({ message: `Deleted weight set "${target.name}".`, tone: 'info' });
+  },
+
+  resetAllWeights: () => {
+    const hasCustom = Object.values(get().weightsBySub).some((w) => clampWeight(w) !== 1);
+    if (!hasCustom && Object.keys(get().weightsBySub).length === 0) return;
+    set({ weightsBySub: {}, lockedOrderIds: [] });
+    persistLightweightPrefs(get());
+    get().pushToast({ message: 'Reset all subreddit weights to 1.0×.', tone: 'info' });
+  },
+
   createCustomFeed: (name, subreddits, description) => {
     const cleanSubs = Array.from(new Set(subreddits.map(normalizeSubKey).filter(Boolean)));
     const feed: FeedConfig = {
@@ -6343,6 +6444,7 @@ const store = create<ViewerStoreState>((set, get) => ({
         version: 3,
         exportedAt: new Date().toISOString(),
         weightsBySub: st.weightsBySub,
+        weightSets: st.weightSets,
         customFeeds: st.feeds.filter((f) => f.kind === 'custom'),
         settings: st.settings,
         searchHistory: st.searchHistory,
@@ -6371,6 +6473,7 @@ const store = create<ViewerStoreState>((set, get) => ({
         }
         return {
           weightsBySub: { ...state.weightsBySub, ...(parsed.weightsBySub || {}) },
+          weightSets: Array.isArray(parsed.weightSets) ? parsed.weightSets : state.weightSets,
           feeds: [...existingMultis, ...importedCustom],
           settings: nextSettings,
           searchHistory: Array.isArray(parsed.searchHistory)

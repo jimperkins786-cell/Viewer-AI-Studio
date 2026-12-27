@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
-import { Minus, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
+import { Bookmark, Check, Minus, Pencil, Plus, RefreshCw, RotateCcw, Save, Search, Trash2, X } from 'lucide-react';
 import { coverageOf } from '../core/coverage';
 import { findNames } from '../core/fuzzy';
 import { useViewerStore } from '../store/viewerStore';
-import { formatScore, normalizeSubKey } from '../core/ranking';
+import { clampWeight, formatScore, normalizeSubKey } from '../core/ranking';
 import { AppLink } from './AppLink';
 import { subPath } from '../core/appLinks';
 
@@ -16,6 +16,14 @@ export function BalancesDrawer({ onClose, isMobileSheet = false }: BalancesDrawe
   const {
     getBalances,
     setSubWeight,
+    weightsBySub,
+    weightSets,
+    saveWeightSet,
+    loadWeightSet,
+    renameWeightSet,
+    overwriteWeightSet,
+    deleteWeightSet,
+    resetAllWeights,
     subFilter,
     setSubFilter,
     openSubreddit,
@@ -36,10 +44,31 @@ export function BalancesDrawer({ onClose, isMobileSheet = false }: BalancesDrawe
   } = useViewerStore();
 
   const [filterText, setFilterText] = useState('');
+  const [savingSet, setSavingSet] = useState(false);
+  const [newSetName, setNewSetName] = useState('');
+  const [renamingSetId, setRenamingSetId] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState('');
   const balances = getBalances();
   const activeSubs = getActiveSubreddits();
   const totalCommunities = activeSubs.length;
   const failedCount = coverageOf(activeSubs, { postsBySub, pendingSubs, errorsBySub }, sortMode, timeWindow).missing.length;
+  const modifiedWeightCount = Object.values(weightsBySub).filter((w) => clampWeight(w) !== 1).length;
+
+  const handleSaveSet = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newSetName.trim()) return;
+    saveWeightSet(newSetName);
+    setNewSetName('');
+    setSavingSet(false);
+  };
+
+  const handleRenameSet = (e: React.FormEvent, id: string) => {
+    e.preventDefault();
+    if (!renameText.trim()) return;
+    renameWeightSet(id, renameText);
+    setRenamingSetId(null);
+    setRenameText('');
+  };
 
   const visibleBalances = filterText.trim()
     ? findNames(balances, filterText, (b) => b.subreddit)
@@ -81,8 +110,178 @@ export function BalancesDrawer({ onClose, isMobileSheet = false }: BalancesDrawe
         </button>
       </div>
 
-      {/* Quick Feed Text Filter + Sub Search + Sample All */}
+      {/* Quick Feed Text Filter + Sub Search + Sample All + Weight Sets */}
       <div className="p-3 border-b space-y-2 shrink-0" style={{ borderColor: 'var(--border-subtle)' }}>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSavingSet((v) => !v)}
+            data-testid="weight-set-save-toggle"
+            className="flex-1 min-h-[32px] px-2.5 rounded-[var(--radius-control)] border text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-[var(--bg-hover)]"
+            style={{
+              borderColor: savingSet ? 'var(--accent)' : 'var(--border-strong)',
+              color: savingSet ? 'var(--accent)' : 'var(--text-primary)',
+            }}
+          >
+            <Bookmark className="w-3.5 h-3.5" />
+            <span>Save weights</span>
+          </button>
+          <button
+            type="button"
+            disabled={modifiedWeightCount === 0}
+            onClick={() => resetAllWeights()}
+            data-testid="weights-reset-all-btn"
+            title="Reset every subreddit weight (including ones not in this feed) back to 1.0×"
+            className="min-h-[32px] px-2.5 rounded-[var(--radius-control)] border text-xs font-medium flex items-center justify-center gap-1 hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:pointer-events-none"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Reset all{modifiedWeightCount > 0 ? ` (${modifiedWeightCount})` : ''}</span>
+          </button>
+        </div>
+
+        {savingSet && (
+          <form
+            onSubmit={handleSaveSet}
+            className="flex items-center gap-1.5 p-2 rounded-lg border"
+            style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+          >
+            <input
+              type="text"
+              value={newSetName}
+              onChange={(e) => setNewSetName(e.target.value)}
+              placeholder="Weight set name…"
+              aria-label="Weight set name"
+              data-testid="weight-set-name-input"
+              autoFocus
+              className="flex-1 min-w-0 px-2 py-1 text-xs rounded border bg-transparent"
+              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+            />
+            <button
+              type="submit"
+              disabled={!newSetName.trim()}
+              data-testid="weight-set-save-submit"
+              className="min-h-[28px] px-2.5 text-xs font-semibold rounded disabled:opacity-40"
+              style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSavingSet(false);
+                setNewSetName('');
+              }}
+              aria-label="Cancel saving weight set"
+              className="min-h-[28px] min-w-[28px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </form>
+        )}
+
+        {weightSets.length > 0 && (
+          <div className="space-y-1 max-h-[140px] overflow-y-auto" data-testid="weight-sets-list">
+            {weightSets.map((ws) => {
+              const count = Object.keys(ws.weights || {}).length;
+              const isRenaming = renamingSetId === ws.id;
+              return (
+                <div
+                  key={ws.id}
+                  data-testid={`weight-set-${ws.id}`}
+                  className="flex items-center gap-1 px-2 py-1 rounded-lg border text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {isRenaming ? (
+                    <form
+                      onSubmit={(e) => handleRenameSet(e, ws.id)}
+                      className="flex-1 flex items-center gap-1 min-w-0"
+                    >
+                      <input
+                        type="text"
+                        value={renameText}
+                        onChange={(e) => setRenameText(e.target.value)}
+                        aria-label={`Rename weight set ${ws.name}`}
+                        autoFocus
+                        className="flex-1 min-w-0 px-1.5 py-0.5 text-xs rounded border bg-transparent"
+                        style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Confirm rename"
+                        className="min-h-[26px] min-w-[26px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRenamingSetId(null)}
+                        aria-label="Cancel rename"
+                        className="min-h-[26px] min-w-[26px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => loadWeightSet(ws.id)}
+                        title={`Load "${ws.name}" (${count} weighted sub${count === 1 ? '' : 's'}; others reset to 1.0×)`}
+                        className="flex-1 min-w-0 flex items-center justify-between gap-1.5 py-0.5 text-left hover:underline"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        <span className="truncate font-medium">{ws.name}</span>
+                        <span className="font-mono-tabular text-[10.5px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                          {count}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => overwriteWeightSet(ws.id)}
+                        title={`Overwrite "${ws.name}" with current weights`}
+                        aria-label={`Overwrite weight set ${ws.name}`}
+                        className="min-h-[26px] min-w-[26px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <Save className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRenamingSetId(ws.id);
+                          setRenameText(ws.name);
+                        }}
+                        title={`Rename "${ws.name}"`}
+                        aria-label={`Rename weight set ${ws.name}`}
+                        className="min-h-[26px] min-w-[26px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteWeightSet(ws.id)}
+                        title={`Delete "${ws.name}"`}
+                        aria-label={`Delete weight set ${ws.name}`}
+                        className="min-h-[26px] min-w-[26px] flex items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
         {samplingAll && pendingSubs.length > 0 ? (
           <button
             type="button"
