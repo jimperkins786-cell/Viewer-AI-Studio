@@ -227,6 +227,8 @@ export interface RedditPost {
   redgifsTags?: string[];
   redgifsNiches?: string[];
   redgifsViews?: number;
+  /** What a model on this computer saw in the picture, see pictureTagger.ts. Only on the post that More like this starts from. */
+  pictureTags?: string[];
   crosspostParent?: string;
   crosspostParentSub?: string;
   crosspostParentTitle?: string;

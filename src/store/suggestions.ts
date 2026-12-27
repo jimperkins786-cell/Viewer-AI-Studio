@@ -1,6 +1,9 @@
 import type { StoreApi } from 'zustand';
 import { apiClient, isNativeCapacitor, type SearchAsk } from '../core/apiClient';
 import type { getPostPlays } from '../core/activityStats';
+import { lookStrengths } from '../core/lookMatch';
+import { compareLooks, lookMatchingOn } from '../core/lookMatcher';
+import { knownPictureTags, pictureTaggingOn, tagPictures } from '../core/pictureTagger';
 import { getPostMediaFingerprint } from '../core/qolLogic';
 import { normalizeSubKey } from '../core/ranking';
 import { redgifsToPost } from '../core/redgifsPosts';
@@ -13,6 +16,7 @@ import {
   DEFAULT_SUGGEST_OPTIONS,
   emptyFeedback,
   extractContentProfile,
+  getPostTagsAndNiches,
   isBlockedBySafetyGuard,
   normalizeTag,
   rankCandidates,
@@ -47,6 +51,10 @@ export interface SuggestState {
   loading: boolean;
   loadingMore: boolean;
   refining: boolean;
+  /** Pictures are being compared, see lookMatcher.ts. */
+  comparing: boolean;
+  /** The picture of the starting post is being read, see pictureTagger.ts. */
+  tagging: boolean;
   done: boolean;
   /** Number of liked posts it is based on (For You). */
   basedOn: number;
@@ -72,6 +80,8 @@ export const EMPTY_SUGGEST: SuggestState = {
   loading: false,
   loadingMore: false,
   refining: false,
+  comparing: false,
+  tagging: false,
   done: false,
   basedOn: 0,
   likes: [],
@@ -109,9 +119,16 @@ interface Run {
   onNews: (() => void) | null;
   options: SuggestOptions;
   feedback: SuggestFeedback;
+  /** Post -> how close its picture is to the seeds, or null when it could not be read. */
+  looks: Map<string, number | null>;
+  comparing: boolean;
 }
 
 const PAGE = 30;
+/** How long the viewer waits for pictures to be compared before it queues what it has. */
+const REEL_LOOKS_MS = 5000;
+/** The same for reading the picture. The model alone needs five seconds to start. */
+const REEL_TAGS_MS = 7000;
 const WINDOWS: TimeWindow[] = ['month', 'year', 'week', 'all'];
 
 function seedsKey(seeds: RedditPost[], mixId?: string | null): string {
@@ -185,6 +202,17 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
 
   const either = (field: string, values: string[]) => values.map((v) => `${field}:${v}`).join(' OR ');
 
+  /** Posts that nobody tagged. Only adult ones, as those are the tags the model is used for. */
+  const needPictureTags = (seeds: RedditPost[]): RedditPost[] =>
+    !pictureTaggingOn() || get().settings.nsfwMode === 'hide'
+      ? []
+      : seeds.filter((s) => s.over18 && !isBlockedBySafetyGuard(s) && getPostTagsAndNiches(s).tags.length === 0 && !knownPictureTags(s));
+
+  const withPictureTags = (seed: RedditPost): RedditPost => {
+    const pictureTags = seed.over18 && get().settings.nsfwMode !== 'hide' ? knownPictureTags(seed) : undefined;
+    return pictureTags?.length && getPostTagsAndNiches(seed).tags.length === 0 ? { ...seed, pictureTags } : seed;
+  };
+
   const enrichSeeds = async (seeds: RedditPost[]): Promise<RedditPost[]> => {
     const out = await Promise.all(
       seeds.map(async (seed) => {
@@ -220,7 +248,7 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
         };
       }),
     );
-    return out;
+    return out.map(withPictureTags);
   };
 
   const mayShow = (isSeedMode: boolean): ((p: RedditPost) => boolean) => {
@@ -446,9 +474,12 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
     run.emptyRounds = run.pool.size > before ? 0 : run.emptyRounds + 1;
   };
 
-  /** Re-ranks the entire loaded pool instantly for More like this (used on initial load, pagination, and every option change). */
-  const renderSimilarPool = (run: Run, taste: Taste, limit: number, patch: Partial<SuggestState>) => {
-    if (!isOnScreen(run)) return;
+  const strengthsOf = (looks: Map<string, number | null>) => (lookMatchingOn() ? lookStrengths(looks) : undefined);
+
+  /** Later the page is no longer re-sorted under the user. What changed counts for what is added below. */
+  const atTop = () => (document.getElementById('viewer-main-scroll')?.scrollTop || 0) < 240;
+
+  const rankPool = (run: Run, taste: Taste) => {
     const st = get();
     const ok = mayShow(true);
     const excludeIds = new Set(run.seeds.map((s) => s.fullName));
@@ -457,16 +488,32 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
       const post = st.entities[raw.fullName] ? { ...raw, ...st.entities[raw.fullName], redgifsTags: raw.redgifsTags || st.entities[raw.fullName].redgifsTags, redgifsNiches: raw.redgifsNiches || st.entities[raw.fullName].redgifsNiches } : raw;
       if (ok(post)) eligible.push(post);
     }
-    const profile = run.profile || buildMultiSeedProfile(run.seeds);
-    const scored = rankCandidates(
+    return rankCandidates(
       eligible,
-      profile,
+      run.profile || buildMultiSeedProfile(run.seeds),
       run.options,
       run.feedback,
       run.relatedSubs,
       tasteToTieBreaker(taste),
       excludeIds,
+      strengthsOf(run.looks),
     );
+  };
+
+  /**
+   * Re-ranks the entire loaded pool instantly for More like this (used on initial load, pagination, and every option change).
+   * `keep` leaves the posts on the page where they are and only ranks what comes after them.
+   */
+  const renderSimilarPool = (run: Run, taste: Taste, limit: number, patch: Partial<SuggestState>, keep = false) => {
+    if (!isOnScreen(run)) return;
+    const profile = run.profile || buildMultiSeedProfile(run.seeds);
+    let scored = rankPool(run, taste);
+    if (keep) {
+      const byId = new Map(scored.map((s) => [s.post.fullName, s]));
+      const onPage = get().suggest.posts.flatMap((p) => byId.get(p.fullName) || []);
+      const there = new Set(onPage);
+      scored = [...onPage, ...scored.filter((s) => !there.has(s))];
+    }
     const sliced = scored.slice(0, limit);
     run.shown = new Set(sliced.map((s) => s.post.fullName));
 
@@ -500,6 +547,56 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
         },
       };
     });
+  };
+
+  /**
+   * Compares the pictures of the best results with the seeds and moves those that look alike up.
+   * The page is only re-sorted while the user is still at its top. Later it counts for what is added below.
+   */
+  const matchLooks = async (run: Run): Promise<void> => {
+    if (!lookMatchingOn() || run.comparing || run.seeds.length === 0 || !isOnScreen(run)) return;
+    const posts = rankPool(run, run.taste || tasteNow()).map((s) => s.post);
+    if (posts.every((p) => run.looks.has(p.fullName))) return;
+    run.comparing = true;
+    store.setState((s) => ({ suggest: { ...s.suggest, comparing: true } }));
+    const found = await compareLooks(run.seeds, posts).catch(() => new Map<string, number | null>());
+    run.comparing = false;
+    for (const [id, closeness] of found) run.looks.set(id, closeness);
+    if (!isOnScreen(run)) return;
+    if (found.size > 0 && atTop() && runs.get(run.key) === run) {
+      renderSimilarPool(run, run.taste || tasteNow(), Math.max(PAGE, get().suggest.posts.length), { comparing: false });
+    } else {
+      store.setState((s) => ({ suggest: { ...s.suggest, comparing: false } }));
+    }
+  };
+
+  /** Reads the picture of a post that nobody tagged, then searches again with what is in it. */
+  const searchByPicture = async (run: Run): Promise<void> => {
+    const bare = needPictureTags(run.seeds);
+    // A saved mix has its own tags
+    if (bare.length === 0 || run.key.startsWith('mix:') || !isOnScreen(run)) return;
+    const wanted = () => isOnScreen(run) && runs.get(run.key) === run;
+    store.setState((s) => ({ suggest: { ...s.suggest, tagging: true } }));
+    await tagPictures(bare, wanted);
+    if (!wanted()) return;
+    const seeds = run.seeds.map(withPictureTags);
+    store.setState((s) => ({ suggest: { ...s.suggest, tagging: false } }));
+    if (!seeds.some((s) => s.pictureTags)) return;
+    await run.busy?.catch(() => {});
+    if (!wanted()) return;
+    run.seeds = seeds;
+    run.profile = buildMultiSeedProfile(seeds);
+    // These are new questions, so they start at the first page again
+    run.round = 0;
+    run.emptyRounds = 0;
+    const render = (patch: Partial<SuggestState>) =>
+      renderSimilarPool(run, run.taste || tasteNow(), Math.max(PAGE, get().suggest.posts.length), patch, !atTop());
+    render({ refining: true, done: false });
+    run.busy = askSimilarRound(run, () => render({ refining: true })).finally(() => {
+      run.busy = null;
+    });
+    await run.busy.catch(() => {});
+    render({ refining: false });
   };
 
   /** Adds the next page for For You (non-seed mode). */
@@ -578,6 +675,8 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
       onNews: null,
       options: { ...options, tagRules: { ...options.tagRules } },
       feedback: emptyFeedback(),
+      looks: new Map(),
+      comparing: false,
     };
     runs.delete(key);
     runs.set(key, run);
@@ -701,6 +800,11 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
       addForYouPage(run, run.taste || tasteNow(), { loading: false });
     }
     if (get().suggest.posts.length < 10) await more();
+    const looks = matchLooks(run);
+    // The page is there already, this only improves it
+    void searchByPicture(run)
+      .then(() => looks)
+      .then(() => matchLooks(run));
   };
 
   const start = async (seed: RedditPost | null, fresh = false): Promise<void> => {
@@ -781,6 +885,7 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
       }).finally(() => {
         if (isOnScreen(run)) {
           renderSimilarPool(run, run.taste || tasteNow(), Math.max(PAGE, get().suggest.posts.length), { refining: false });
+          void matchLooks(run);
         }
       });
     }, 320);
@@ -856,17 +961,19 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
 
     if (run.seeds.length > 0) {
       const targetCount = st.suggest.posts.length + PAGE;
+      const keep = run.looks.size > 0;
       store.setState((s) => ({ suggest: { ...s.suggest, loadingMore: true } }));
       for (let i = 0; i < 2 && run.emptyRounds < 2; i += 1) {
         await (run.busy ?? askSimilarRound(run, () => {}));
-        renderSimilarPool(run, taste, targetCount, { loading: false, loadingMore: true });
+        renderSimilarPool(run, taste, targetCount, { loading: false, loadingMore: true }, keep);
         if (get().suggest.posts.length >= targetCount) break;
       }
       renderSimilarPool(run, taste, targetCount, {
         loading: false,
         loadingMore: false,
         done: run.emptyRounds >= 2 && get().suggest.posts.length < targetCount,
-      });
+      }, keep);
+      void matchLooks(run);
       return;
     }
 
@@ -889,7 +996,12 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
     seed: RedditPost,
     preset: SuggestPresetId = 'balanced',
   ): Promise<{ posts: RedditPost[]; reasons: Record<string, string> }> => {
-    const enriched = (await enrichSeeds([seed]))[0] || seed;
+    let enriched = (await enrichSeeds([seed]))[0] || seed;
+    const bare = needPictureTags([enriched]);
+    if (bare.length > 0) {
+      await Promise.race([tagPictures(bare, () => true), new Promise((r) => setTimeout(r, REEL_TAGS_MS))]);
+      enriched = withPictureTags(enriched);
+    }
     const profile = extractContentProfile(enriched);
     const options = applyPreset(DEFAULT_SUGGEST_OPTIONS, preset);
     const plan = buildSearchPlan(profile, options, []);
@@ -945,15 +1057,18 @@ export function createSuggestions({ store, reconcile, plays, loadLibrary }: Deps
 
     const ok = mayShow(true);
     const deduped = dedupeCrossPlatform(collected, new Set([enriched.fullName])).filter(ok);
-    const scored = rankCandidates(
-      deduped,
-      profile,
-      options,
-      emptyFeedback(),
-      new Set(),
-      tasteToTieBreaker(tasteNow()),
-      new Set([enriched.fullName]),
-    ).slice(0, 24);
+    const taste = tasteToTieBreaker(tasteNow());
+    const rank = (looks?: Map<string, number>) =>
+      rankCandidates(deduped, profile, options, emptyFeedback(), new Set(), taste, new Set([enriched.fullName]), looks);
+    let ranked = rank();
+    if (lookMatchingOn()) {
+      const looks = await Promise.race([
+        compareLooks([enriched], ranked.map((s) => s.post)).catch(() => null),
+        new Promise<null>((r) => setTimeout(r, REEL_LOOKS_MS, null)),
+      ]);
+      if (looks) ranked = rank(strengthsOf(looks));
+    }
+    const scored = ranked.slice(0, 24);
 
     const reasons: Record<string, string> = {};
     for (const s of scored) reasons[s.post.fullName] = s.reason;

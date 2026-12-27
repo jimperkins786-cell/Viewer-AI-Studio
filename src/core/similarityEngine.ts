@@ -61,6 +61,8 @@ export interface SavedSuggestMix {
 export interface ContentProfile {
   tags: string[];
   tagWeights: Record<string, number>;
+  /** Those of the tags that were read from the picture, surest first. */
+  pictureTags?: string[];
   niches: string[];
   creators: string[];
   subreddits: string[];
@@ -456,6 +458,11 @@ export function extractContentProfile(post: RedditPost): ContentProfile {
     const w = tagRarityWeight(t);
     if (w > 0) tagWeights[t] = Math.max(tagWeights[t] || 0, w * 1.4);
   }
+  // Tags read from the picture say what is in it better than the title, but not as well as the uploader
+  const pictureTags = sanitizeSearchTerms((post.pictureTags || []).map(normalizeTag));
+  for (const t of pictureTags) {
+    tagWeights[t] = Math.max(tagWeights[t] || 0, 1.5);
+  }
   // 2. Niches are scored separately via sharedNiches; only mirror into tagWeights when explicit tags are absent
   if (rgTags.length === 0) {
     for (const n of niches) {
@@ -496,6 +503,7 @@ export function extractContentProfile(post: RedditPost): ContentProfile {
   return {
     tags: sortedTags,
     tagWeights,
+    ...(pictureTags.length > 0 ? { pictureTags } : {}),
     niches,
     creators: [...creators],
     subreddits,
@@ -591,9 +599,12 @@ export function buildMultiSeedProfile(posts: RedditPost[]): ContentProfile {
   const videoCount = profiles.filter((p) => p.format === 'video').length;
   const soundCount = profiles.filter((p) => p.hasSound).length;
 
+  const pictureTags = [...new Set(profiles.flatMap((p) => p.pictureTags || []))];
+
   return {
     tags,
     tagWeights,
+    ...(pictureTags.length > 0 ? { pictureTags } : {}),
     niches,
     creators,
     subreddits,
@@ -932,6 +943,9 @@ export function scoreCandidate(
   };
 }
 
+/** What the closest picture adds. Enough to pass posts that only share a few words of the title. */
+const LOOK_PULL = 6;
+
 export function rankCandidates(
   pool: RedditPost[],
   seed: ContentProfile,
@@ -940,12 +954,18 @@ export function rankCandidates(
   relatedSubs: Set<string>,
   taste?: TasteTieBreaker,
   excludeIds: Set<string> = new Set(),
+  /** Post -> how much its picture looks like the seed's, see lookStrengths. */
+  looks?: ReadonlyMap<string, number>,
 ): ScoredCandidate[] {
   const deduped = dedupeCrossPlatform(pool, excludeIds);
   const scored: ScoredCandidate[] = [];
   for (const post of deduped) {
     const res = scoreCandidate(post, seed, options, feedback, relatedSubs, taste);
-    if (res) scored.push(res);
+    if (!res) continue;
+    const look = looks?.get(post.fullName) || 0;
+    res.score += look * LOOK_PULL;
+    if (look >= 0.35) res.reason = `Looks alike · ${res.reason.split(' · ')[0]}`;
+    scored.push(res);
   }
   scored.sort((a, b) => b.score - a.score);
 
@@ -1051,6 +1071,12 @@ export function buildSearchPlan(
     }
   } else if (primaryTags.length === 1) {
     redgifsTags.push([primaryTags[0]]);
+  }
+
+  // Words of the title are rarely tags, so next to one of them a tag read from the picture finds nothing
+  const seen = (seed.pictureTags || []).filter((t) => !avoidSet.has(t));
+  if (seen.length > 0 && mustTags.length === 0 && likedTags.length === 0) {
+    redgifsTags.unshift(...(seen.length > 1 ? [seen.slice(0, 2)] : []), [seen[0]]);
   }
 
   // Add style/cast/mood tag modifier if chosen

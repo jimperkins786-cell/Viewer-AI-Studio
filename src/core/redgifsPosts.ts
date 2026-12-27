@@ -54,7 +54,10 @@ export function redgifsSearchUrl(params: RedgifsSearchParams): string {
   if (params.type === 'g' || params.type === 'i') {
     qs.set('type', params.type);
   }
-  if (params.niche && /^[a-z0-9_-]{2,60}$/i.test(params.niche)) {
+  // RedGIFs refuses a search with an order it does not know, and niches know other ones than tags
+  const byNiche = Boolean(params.niche && /^[a-z0-9_-]{2,60}$/i.test(params.niche));
+  qs.set('order', (byNiche ? { best: 'best', top: 'top', new: 'latest', trending: 'hot' } : { best: 'score', top: 'top', new: 'latest', trending: 'trending' })[order]);
+  if (params.niche && byNiche) {
     return `https://api.redgifs.com/v2/niches/${encodeURIComponent(params.niche.toLowerCase())}/gifs?${qs}`;
   }
   const cleanTags = (params.tags || [])

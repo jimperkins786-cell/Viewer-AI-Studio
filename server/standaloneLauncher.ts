@@ -19,6 +19,9 @@ const MAX_PORT = DEFAULT_PORT + 20;
 const STATIC_EXT_RE =
   /\.(?:js|mjs|cjs|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot|json|webmanifest|txt|xml|wasm)$/i;
 
+/** The image models the user downloaded (src/core/pictureHelpers.ts). They are no app files, so the cleanup leaves them. */
+const MODEL_CACHE = 'transformers-cache';
+
 // Evicts any previously installed Workbox PWA Service Worker on localhost so EXE upgrades never serve stale assets
 const CLEANUP_SW_JS = `
 self.addEventListener('install', () => {
@@ -28,7 +31,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     try {
       const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
+      await Promise.all(keys.filter((k) => k !== '${MODEL_CACHE}').map((k) => caches.delete(k)));
     } catch {}
     try {
       await self.registration.unregister();
@@ -59,7 +62,7 @@ const CLEANUP_REGISTER_SW_JS = `
     if ('caches' in window) {
       caches.keys().then(function (keys) {
         keys.forEach(function (k) {
-          caches.delete(k).catch(function () {});
+          if (k !== '${MODEL_CACHE}') caches.delete(k).catch(function () {});
         });
       }).catch(function () {});
     }

@@ -205,3 +205,42 @@ describe('similarityEngine', () => {
     assert.deepEqual(ranked.map((r) => r.post.id), ['c1']);
   });
 });
+
+describe('matching by looks', () => {
+  const seed = extractContentProfile(makePost('seed', { redgifsTags: ['Beach', 'Sunset'] }));
+  const rank = (looks?: Map<string, number>) =>
+    rankCandidates(
+      [
+        makePost('tagged', { author: 'a1', redgifsTags: ['Beach'] }),
+        makePost('alike', { author: 'a2', redgifsTags: [] }),
+        makePost('other', { author: 'a3', redgifsTags: [] }),
+      ],
+      seed,
+      DEFAULT_SUGGEST_OPTIONS,
+      emptyFeedback(),
+      new Set(),
+      undefined,
+      new Set(),
+      looks,
+    );
+
+  it('moves a post that looks alike up and says so', () => {
+    assert.equal(rank()[0].post.id, 'tagged');
+    const [first] = rank(new Map([['t3_alike', 1]]));
+    assert.equal(first.post.id, 'alike');
+    assert.match(first.reason, /^Looks alike/);
+  });
+
+  it('changes nothing without looks', () => {
+    assert.deepEqual(rank(new Map()), rank());
+  });
+
+  it('never brings back what a rule or the safety list leaves out', () => {
+    const options = { ...DEFAULT_SUGGEST_OPTIONS, tagRules: { beach: 'must' as const } };
+    const ids = rankCandidates(
+      [makePost('alike', { author: 'a2', redgifsTags: [] }), makePost('tagged', { author: 'a1', redgifsTags: ['Beach'] })],
+      seed, options, emptyFeedback(), new Set(), undefined, new Set(), new Map([['t3_alike', 1]]),
+    ).map((s) => s.post.id);
+    assert.deepEqual(ids, ['tagged']);
+  });
+});

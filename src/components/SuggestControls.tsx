@@ -252,7 +252,7 @@ export function SuggestControls() {
 
   if (suggest.seeds.length === 0 && !suggest.activeMixId) return null;
 
-  const { options, seedTags, seedNiches, trail, commonalitySummary, refining } = suggest;
+  const { options, seedTags, seedNiches, trail, commonalitySummary, refining, comparing, tagging } = suggest;
   const customRuleTags = Object.keys(options.tagRules).filter((t) => !seedTags.includes(t));
   // The user's own tags always show, however many the post has itself
   const chipTags = Array.from(new Set([...seedTags.slice(0, 14), ...Object.keys(options.tagRules).filter((t) => seedTags.includes(t)), ...customRuleTags]));
@@ -525,9 +525,9 @@ export function SuggestControls() {
         </label>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {refining && (
+          {(refining || tagging || comparing) && (
             <span className="text-[11px] mr-1" style={{ color: 'var(--text-muted)' }}>
-              Fetching more…
+              {refining ? 'Fetching more…' : tagging ? 'Reading the picture…' : 'Comparing pictures…'}
             </span>
           )}
           {isDirty && (

@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useSyncExternalStore } from 'react';
 import { SettingsFinder } from './SettingsFinder';
 import { ToolSettings } from './ToolSettings';
 import { AppLink } from './AppLink';
@@ -41,6 +41,9 @@ import {
   type DefaultSortScope,
 } from '../core/defaultSorts';
 import { MEDIA_QUALITY_META } from '../core/mediaQuality';
+import { lookStatus, onLookStatus, setLookMatching, type LookStatus } from '../core/lookMatcher';
+import { pictureModelsSupported } from '../core/pictureHelpers';
+import { onTagStatus, setPictureTagging, tagStatus, type TagStatus } from '../core/pictureTagger';
 import {
   DEFAULT_UI_SCALE,
   MAX_UI_SCALE,
@@ -57,6 +60,50 @@ import {
   clampAutoFitMargin,
 } from '../core/autoFit';
 import { useViewerStore } from '../store/viewerStore';
+
+const LOOK_STATUS_TEXT: Record<LookStatus, string> = {
+  off: 'Compares thumbnails on this computer and moves pictures that look alike up in More like this. Downloads about 76 MB once. Turning it off deletes it.',
+  idle: 'On for this computer. Loads when you open More like this.',
+  loading: 'Getting ready. The first time downloads about 76 MB.',
+  ready: 'On for this computer, and ready.',
+  failed: 'Could not start. Check your connection. It tries again when you open More like this.',
+};
+
+function tagStatusText(status: TagStatus): string {
+  if (status.state === 'loading') return `Getting ready, ${status.percent}%. The first time downloads about 370 MB.`;
+  if (status.state === 'on') return 'On for this computer. Loads for a moment when you open More like this on a post without tags.';
+  if (status.state === 'failed') return 'Could not start. Check your connection. It tries again when you open More like this.';
+  return 'For adult posts that nobody tagged. Finds the act in the picture on this computer, then searches Reddit and RedGIFs for it. Downloads about 370 MB once. Turning it off deletes it.';
+}
+
+/** Kept on this computer only, so these are not among the synced settings. */
+function PictureModelSettings({ disabled }: { disabled: boolean }) {
+  const looks = useSyncExternalStore(onLookStatus, lookStatus);
+  const tags = useSyncExternalStore(onTagStatus, tagStatus);
+  if (!pictureModelsSupported()) return null;
+  const rows = [
+    { id: 'match-by-looks', name: 'Match by looks in “More like this”', text: LOOK_STATUS_TEXT[looks], on: looks !== 'off', set: setLookMatching },
+    { id: 'tag-by-picture', name: 'Tag posts by their picture in “More like this”', text: tagStatusText(tags), on: tags.state !== 'off', set: setPictureTagging },
+  ];
+  return rows.map(({ id, name, text, on, set }) => (
+    <label key={id} className="flex items-center justify-between gap-3 p-2.5 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--border-subtle)' }}>
+      <span style={{ color: 'var(--text-primary)' }}>
+        {name}
+        <span className="block text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }} data-testid={`${id}-status`}>
+          {text}
+        </span>
+      </span>
+      <input
+        type="checkbox"
+        data-testid={`setting-${id}`}
+        checked={on}
+        disabled={disabled}
+        onChange={(e) => void set(e.target.checked)}
+        className="accent-[var(--accent)] shrink-0"
+      />
+    </label>
+  ));
+}
 
 const THEMES: Array<{ id: ThemeId; name: string; swatch: string; desc: string }> = [
   { id: 'amoled', name: 'AMOLED Black', swatch: '#000000', desc: 'True black OLED default' },
@@ -1639,6 +1686,7 @@ export function SettingsView() {
               className="accent-[var(--accent)] shrink-0"
             />
           </label>
+          <PictureModelSettings disabled={settings.enableMoreLikeThis === false} />
           <label className="flex items-center justify-between p-2.5 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--border-subtle)' }}>
             <span style={{ color: 'var(--text-primary)' }}>Show Related Subreddits strip</span>
             <input
