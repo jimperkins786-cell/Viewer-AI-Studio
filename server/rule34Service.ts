@@ -286,39 +286,53 @@ export function createRule34Service(deps: Rule34ServiceDeps = {}) {
           .map((n) => n.trim().toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_()\-]/g, ''))
           .filter((n) => n.length >= 2 && !isUnderageText(n) && !isLeakedText(n)),
       ),
-    ).slice(0, 20);
+    ).slice(0, 10);
 
     if (cleanNames.length === 0) return { tags: [] };
 
-    const cacheKey = `tags:${cleanNames.join(',')}`;
-    const cached = cacheGet(tagsCache, cacheKey);
-    if (cached) return { tags: cached };
-
-    const qs = new URLSearchParams({
-      page: 'dapi',
-      s: 'tag',
-      q: 'index',
-      json: '1',
-      limit: String(Math.min(50, cleanNames.length * 2)),
-      names: cleanNames.join(' '),
-      user_id: creds.userId,
-      api_key: creds.apiKey,
-    });
-
-    const resp = await scheduleFetch(`${RULE34_API_BASE}?${qs.toString()}`, creds);
-    if (!resp.ok) {
-      return { tags: [], error: scrubRule34Secrets(resp.error || 'Tag lookup failed.', creds) };
+    const results: Rule34TagEntry[] = [];
+    const missing: string[] = [];
+    for (const name of cleanNames) {
+      const hit = cacheGet(tagsCache, `tag:${name}`);
+      if (hit) results.push(...hit);
+      else missing.push(name);
     }
 
-    const parsed = parseRule34TagsBody(resp.body);
-    if (parsed.error) {
-      recordError();
-      return { tags: [], error: scrubRule34Secrets(parsed.error, creds) };
+    let lastError: string | undefined;
+    // Rule34's s=tag&q=index endpoint filters by `name` (single tag), not `names`.
+    for (const name of missing.slice(0, 5)) {
+      const qs = new URLSearchParams({
+        page: 'dapi',
+        s: 'tag',
+        q: 'index',
+        json: '1',
+        limit: '10',
+        name,
+        user_id: creds.userId,
+        api_key: creds.apiKey,
+      });
+
+      const resp = await scheduleFetch(`${RULE34_API_BASE}?${qs.toString()}`, creds);
+      if (!resp.ok) {
+        lastError = scrubRule34Secrets(resp.error || 'Tag lookup failed.', creds);
+        break;
+      }
+
+      const parsed = parseRule34TagsBody(resp.body);
+      if (parsed.error) {
+        recordError();
+        lastError = scrubRule34Secrets(parsed.error, creds);
+        break;
+      }
+
+      recordSuccess();
+      const matched = parsed.tags.filter((t) => t.name === name);
+      const toCache = matched.length > 0 ? matched : parsed.tags.slice(0, 1);
+      cacheSet(tagsCache, `tag:${name}`, toCache, TAGS_CACHE_TTL_MS);
+      results.push(...toCache);
     }
 
-    recordSuccess();
-    cacheSet(tagsCache, cacheKey, parsed.tags, TAGS_CACHE_TTL_MS);
-    return parsed;
+    return results.length > 0 || !lastError ? { tags: results } : { tags: [], error: lastError };
   }
 
   return {

@@ -45,7 +45,9 @@ import {
   patchCachedPost,
   redditFetchJson,
   resolveRandomSubreddit,
+  resolveImgurAlbum,
   resolveRedditAudioUrl,
+  resolveRedditGalleryImageUrl,
   resolveRedgifsMedia,
   resolveRedgifsVideoUrl,
   resolveStreamableVideoUrl,
@@ -104,7 +106,7 @@ function requireSafeOrigin(
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, app: 'viewer', version: '1.6.0' });
+  res.json({ ok: true, app: 'viewer', version: '1.6.1' });
 });
 
 // ============================================================
@@ -955,6 +957,29 @@ app.get('/api/reddit-audio/:videoId', async (req, res) => {
   res.redirect(302, resolved);
 });
 
+app.get('/api/reddit-gallery-image/:mediaId', async (req, res) => {
+  const resolved = await resolveRedditGalleryImageUrl(String(req.params.mediaId || ''));
+  if (!resolved) {
+    res.setHeader('Cache-Control', 'public, max-age=120');
+    res.status(404).end();
+    return;
+  }
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.redirect(302, resolved);
+});
+
+app.get('/api/imgur-album/:albumId', async (req, res) => {
+  const items = await resolveImgurAlbum(String(req.params.albumId || ''));
+  if (!items || items.length === 0) {
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(404).json({ items: [] });
+    return;
+  }
+  res.setHeader('Cache-Control', 'public, max-age=1800');
+  res.json({ items });
+});
+
 async function streamSafeMediaProxy(
   resolved: string,
   req: express.Request,
@@ -1486,7 +1511,7 @@ app.get('/api/desktop/info', (_req, res) => {
   res.json({
     available: Boolean(meta) || canBuildOnDemand,
     filename: DESKTOP_EXE_FILENAME,
-    version: '1.6.0',
+    version: '1.6.1',
     sizeBytes: meta?.sizeBytes ?? 0,
     builtAt: meta?.builtAt ?? null,
     sha256: meta?.sha256 ?? null,
@@ -1507,7 +1532,7 @@ app.post('/api/desktop/prepare', requireSafeOrigin, async (_req, res) => {
   res.json({
     available: true,
     filename: DESKTOP_EXE_FILENAME,
-    version: '1.6.0',
+    version: '1.6.1',
     sizeBytes: meta.sizeBytes,
     builtAt: meta.builtAt,
     sha256: meta.sha256,

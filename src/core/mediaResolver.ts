@@ -115,14 +115,27 @@ export function detectIsComic(
   gallery?: GalleryItem[],
 ): boolean {
   const subKey = subreddit.toLowerCase();
-  if (COMIC_SUB_HINTS.has(subKey)) return true;
+  const isComicSub =
+    COMIC_SUB_HINTS.has(subKey) ||
+    /(?:comic|comix|manga|doujin|webtoon|manhwa)/i.test(subKey);
   if (gallery && gallery.length > 0) {
     // Animated GIF / video slideshows (e.g. vertical 9:16 phone GIFs) should not be auto-treated as comics
     if (gallery.some((item) => item.isAnimated)) return false;
+    if (isComicSub) return true;
     return gallery.some((item) => item.width > 0 && item.height / item.width >= 1.6);
   }
+  if (isComicSub) return true;
   if (width && height && width > 0 && height / width >= 1.6) return true;
   return false;
+}
+
+/** Extracts an Imgur album/gallery ID from `imgur.com/a/<id>` or `imgur.com/gallery/<slug>-<id>`. */
+export function extractImgurAlbumId(url: string): string | null {
+  if (!url) return null;
+  const match = url.match(
+    /^https?:\/\/(?:www\.|m\.)?imgur\.com\/(?:a|gallery)\/(?:[a-z0-9-]+-)?([a-zA-Z0-9]{5,12})(?:[/?#]|$)/i,
+  );
+  return match ? match[1] : null;
 }
 
 export function extractRedgifsId(url: string): string | null {
@@ -342,44 +355,81 @@ export function extractRedditVideoId(fallbackUrl: string): string | null {
   }
 }
 
-function extractGallery(raw: Record<string, any>): GalleryItem[] | undefined {
-  if (!raw.is_gallery || !raw.media_metadata) return undefined;
-  const meta = raw.media_metadata as Record<string, any>;
-  const order: Array<{ media_id: string; caption?: string }> =
-    raw.gallery_data?.items ||
-    Object.keys(meta).map((media_id) => ({ media_id }));
+function inferRedditGalleryExt(raw: Record<string, any>): string | null {
+  const thumb = typeof raw.thumbnail === 'string' ? decodeHtmlEntities(raw.thumbnail) : '';
+  const m = thumb.match(/redd\.it\/[a-z0-9]{8,20}\.(jpeg|jpg|png|webp|gif)(?:[?#]|$)/i);
+  return m ? m[1].toLowerCase() : null;
+}
 
+function extractGallery(
+  raw: Record<string, any>,
+  useDirectRedgifs?: boolean,
+): GalleryItem[] | undefined {
+  const meta = (raw.media_metadata && typeof raw.media_metadata === 'object'
+    ? raw.media_metadata
+    : {}) as Record<string, any>;
+  const galleryOrder: Array<{ media_id: string; caption?: string; is_deleted?: boolean }> =
+    Array.isArray(raw.gallery_data?.items) && raw.gallery_data.items.length > 0
+      ? raw.gallery_data.items
+      : Object.keys(meta).map((media_id) => ({ media_id }));
+
+  if (!raw.is_gallery || galleryOrder.length === 0) return undefined;
+
+  const inferredExt = inferRedditGalleryExt(raw);
   const items: GalleryItem[] = [];
-  for (const entry of order) {
+  for (const entry of galleryOrder) {
+    if (!entry?.media_id || entry.is_deleted === true) continue;
     const item = meta[entry.media_id];
-    if (!item || item.status !== 'valid') continue;
-    const s = item.s || {};
-    const previews: Array<{ u?: string; x?: number; y?: number }> = item.p || [];
-    const bestPreview =
-      previews.find((p) => (p.x ?? 0) >= 1080) || previews[previews.length - 1];
-    const lowPreview =
-      previews.find((p) => (p.x ?? 0) >= 480 && (p.x ?? 0) <= 720) ||
-      previews.find((p) => (p.x ?? 0) >= 320) ||
-      previews[0];
-    const originalUrl = decodeHtmlEntities(s.u || s.gif || s.mp4 || '');
-    const previewUrl = decodeHtmlEntities(bestPreview?.u || originalUrl);
-    const lowUrl = lowPreview?.u ? decodeHtmlEntities(lowPreview.u) : undefined;
-    const mp4Url = s.mp4 ? decodeHtmlEntities(s.mp4) : undefined;
-    const gifUrl = s.gif ? decodeHtmlEntities(s.gif) : undefined;
-    if (!previewUrl && !mp4Url) continue;
+    if (item && item.status === 'valid') {
+      const s = item.s || {};
+      const previews: Array<{ u?: string; x?: number; y?: number }> = item.p || [];
+      const bestPreview =
+        previews.find((p) => (p.x ?? 0) >= 1080) || previews[previews.length - 1];
+      const lowPreview =
+        previews.find((p) => (p.x ?? 0) >= 480 && (p.x ?? 0) <= 720) ||
+        previews.find((p) => (p.x ?? 0) >= 320) ||
+        previews[0];
+      const originalUrl = decodeHtmlEntities(s.u || s.gif || s.mp4 || '');
+      const previewUrl = decodeHtmlEntities(bestPreview?.u || originalUrl);
+      const lowUrl = lowPreview?.u ? decodeHtmlEntities(lowPreview.u) : undefined;
+      const mp4Url = s.mp4 ? decodeHtmlEntities(s.mp4) : undefined;
+      const gifUrl = s.gif ? decodeHtmlEntities(s.gif) : undefined;
+      if (!previewUrl && !mp4Url) continue;
 
-    items.push({
-      id: entry.media_id,
-      url: previewUrl || originalUrl,
-      originalUrl: originalUrl || previewUrl,
-      lowUrl: lowUrl && lowUrl !== originalUrl ? lowUrl : undefined,
-      mp4Url,
-      gifUrl,
-      isAnimated: Boolean(mp4Url || gifUrl || item.e === 'AnimatedImage'),
-      width: Number(s.x || bestPreview?.x || 1200),
-      height: Number(s.y || bestPreview?.y || 900),
-      caption: entry.caption,
-    });
+      items.push({
+        id: entry.media_id,
+        url: previewUrl || originalUrl,
+        originalUrl: originalUrl || previewUrl,
+        lowUrl: lowUrl && lowUrl !== originalUrl ? lowUrl : undefined,
+        mp4Url,
+        gifUrl,
+        isAnimated: Boolean(mp4Url || gifUrl || item.e === 'AnimatedImage'),
+        width: Number(s.x || bestPreview?.x || 1200),
+        height: Number(s.y || bestPreview?.y || 900),
+        caption: entry.caption,
+      });
+    } else if (
+      item?.status !== 'deleted' &&
+      /^[a-z0-9]{8,20}$/i.test(String(entry.media_id))
+    ) {
+      // Reddit's API sometimes returns media_metadata[id] = { status: "failed" } even though
+      // https://i.redd.it/<media_id>.<ext> is live at full resolution.
+      const cleanId = String(entry.media_id);
+      const recoveredUrl = inferredExt
+        ? `https://i.redd.it/${cleanId}.${inferredExt}`
+        : useDirectRedgifs
+          ? `https://i.redd.it/${cleanId}.jpeg`
+          : `/api/reddit-gallery-image/${cleanId}`;
+      items.push({
+        id: cleanId,
+        url: recoveredUrl,
+        originalUrl: recoveredUrl,
+        isAnimated: inferredExt === 'gif',
+        width: 1200,
+        height: 1600,
+        caption: entry.caption,
+      });
+    }
   }
   return items.length > 0 ? items : undefined;
 }
@@ -744,7 +794,7 @@ function resolveMediaFromRaw(
   let imageUrl: string | undefined;
   let originalImageUrl: string | undefined;
 
-  const extractedGallery = extractGallery(mediaSource);
+  const extractedGallery = extractGallery(mediaSource, useDirectRedgifs);
   if (extractedGallery) {
     mediaKind = 'gallery';
     gallery = extractedGallery;
@@ -865,10 +915,17 @@ function resolveMediaFromRaw(
           originalImageUrl = url || sourceImage || previewHighRes;
         } else {
           const imgurPage = url.match(/^https?:\/\/(?:www\.|m\.)?imgur\.com\/([a-zA-Z0-9]{5,10})$/i);
+          const imgurAlbumId = extractImgurAlbumId(url);
           if (imgurPage) {
             mediaKind = 'image';
             imageUrl = `https://i.imgur.com/${imgurPage[1]}.jpg`;
             originalImageUrl = imageUrl;
+          } else if (imgurAlbumId && (previewHighRes || sourceImage || oembedPoster)) {
+            // Imgur album/gallery link: render Reddit's full preview natively immediately,
+            // and upgrade to the full Imgur gallery when the album is still live.
+            mediaKind = 'image';
+            imageUrl = previewHighRes || sourceImage || oembedPoster;
+            originalImageUrl = sourceImage || previewHighRes || oembedPoster;
           } else if (previewHighRes && !mediaSource.is_self) {
             imageUrl = previewHighRes;
             originalImageUrl = sourceImage || previewHighRes;

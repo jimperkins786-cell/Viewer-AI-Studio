@@ -116,4 +116,40 @@ describe('rule34Service — server-only credentials, rate limiting, caching, and
     assert.ok(duringBackoff.error?.includes('backing off'));
     assert.equal(fetchCalls, 3);
   });
+
+  it('queries fetchTagCounts using single-tag `name=` parameter and caches per tag', async () => {
+    let clock = NOW_MS;
+    const seenUrls: string[] = [];
+    const svc = createRule34Service({
+      dataDir: makeTempDir(),
+      env: { RULE34_USER_ID: '100', RULE34_API_KEY: 'key123' },
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      fetchImpl: (async (url: string | URL) => {
+        const u = String(url);
+        seenUrls.push(u);
+        const parsed = new URL(u);
+        const name = parsed.searchParams.get('name');
+        assert.ok(name, 'expected single-tag `name` query param');
+        assert.equal(parsed.searchParams.get('names'), null);
+        return new Response(
+          `<tags><tag type="0" count="12345" name="${name}" ambiguous="false" id="1"/></tags>`,
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+
+    const res1 = await svc.fetchTagCounts(['paizuri', 'guro']);
+    assert.equal(res1.tags.length, 2);
+    assert.equal(res1.tags[0].name, 'paizuri');
+    assert.equal(res1.tags[0].count, 12345);
+    assert.equal(seenUrls.length, 2);
+
+    // Second call hits per-tag cache -> zero additional fetches
+    const res2 = await svc.fetchTagCounts(['paizuri']);
+    assert.equal(res2.tags.length, 1);
+    assert.equal(seenUrls.length, 2);
+  });
 });

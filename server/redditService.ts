@@ -9,6 +9,7 @@ import type {
   AccountInfo,
   CommentNode,
   CommentSort,
+  GalleryItem,
   InboxBox,
   InboxMessage,
   Multireddit,
@@ -20,6 +21,8 @@ import type {
 } from '../src/core/types';
 import {
   decodeHtmlEntities,
+  detectIsComic,
+  extractImgurAlbumId,
   normalizeRedditPost,
   parseCommentTree,
 } from '../src/core/mediaResolver';
@@ -177,6 +180,8 @@ const aboutCache = new BoundedTtlCache<SubredditAbout>(200);
 const flairCache = new BoundedTtlCache<FlairOption[]>(200);
 const meSyncCache = new BoundedTtlCache<AccountInfo>(4);
 const audioProbeCache = new BoundedTtlCache<string | null>(200);
+const galleryImageProbeCache = new BoundedTtlCache<string | null>(300);
+const imgurAlbumCache = new BoundedTtlCache<GalleryItem[] | null>(200);
 const redgifsTokenCache = new BoundedTtlCache<string>(2);
 const redgifsUrlCache = new BoundedTtlCache<string>(200);
 const streamableUrlCache = new BoundedTtlCache<string>(200);
@@ -1021,7 +1026,10 @@ export async function fetchPostComments(
     const { data } = await fetchImpatiently<any[]>(`${normalizedPath}/.json?${qs.toString()}`, 5000);
     const rawPost = data?.[0]?.data?.children?.[0]?.data;
     const rawComments = data?.[1]?.data?.children || [];
-    const post = rawPost ? normalizeRedditPost(rawPost) : undefined;
+    let post = rawPost ? normalizeRedditPost(rawPost) : undefined;
+    if (post) {
+      post = await enrichImgurAlbumPost(post);
+    }
     const parsed = parseCommentTree(rawComments, 0, 10);
     const payload = { post, ...parsed };
     commentsCache.set(cacheKey, payload, 10 * 60_000);
@@ -1775,4 +1783,151 @@ export function clearAccountCaches(): void {
 
 export function clearCommentsCaches(): void {
   commentsCache.clear();
+}
+
+const REDDIT_GALLERY_EXTS = ['jpeg', 'jpg', 'png', 'webp', 'gif'] as const;
+const IMGUR_PUBLIC_CLIENT_ID = '546c25a59c58ad7';
+
+/**
+ * Probes `https://i.redd.it/<id>.<ext>` when Reddit's API returns `status: "failed"`
+ * in `media_metadata` for a live gallery item.
+ */
+export async function resolveRedditGalleryImageUrl(mediaId: string): Promise<string | null> {
+  const cleanId = mediaId.trim().replace(/[^a-zA-Z0-9]/g, '');
+  if (cleanId.length < 8 || cleanId.length > 20) return null;
+  const cached = galleryImageProbeCache.get(cleanId);
+  if (cached !== null) return cached || null;
+
+  for (const ext of REDDIT_GALLERY_EXTS) {
+    const candidate = `https://i.redd.it/${cleanId}.${ext}`;
+    try {
+      const res = await fetch(candidate, {
+        method: 'HEAD',
+        headers: { 'User-Agent': REDDIT_USER_AGENT },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (res.ok) {
+        galleryImageProbeCache.set(cleanId, candidate, 24 * 60 * 60_000);
+        return candidate;
+      }
+    } catch {
+      // Try next extension
+    }
+  }
+  galleryImageProbeCache.set(cleanId, '', 5 * 60_000);
+  return null;
+}
+
+/**
+ * Fetches live Imgur album/gallery items via Imgur's public web API.
+ * Returns null if the album was deleted/purged or is unreachable.
+ */
+export async function resolveImgurAlbum(albumId: string): Promise<GalleryItem[] | null> {
+  const cleanId = albumId.trim().replace(/[^a-zA-Z0-9]/g, '');
+  if (cleanId.length < 5 || cleanId.length > 12) return null;
+  const cached = imgurAlbumCache.get(cleanId);
+  if (cached !== null) return cached.length > 0 ? cached : null;
+
+  try {
+    const res = await fetch(
+      `https://api.imgur.com/post/v1/albums/${cleanId}?client_id=${IMGUR_PUBLIC_CLIENT_ID}&include=media`,
+      {
+        headers: { 'User-Agent': REDDIT_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(4500),
+      },
+    );
+    if (!res.ok) {
+      imgurAlbumCache.set(cleanId, [], 10 * 60_000);
+      return null;
+    }
+    const json = (await res.json()) as {
+      media?: Array<{
+        id?: string;
+        type?: string;
+        mime_type?: string;
+        url?: string;
+        width?: number;
+        height?: number;
+        metadata?: { description?: string; title?: string; is_animated?: boolean };
+      }>;
+    };
+    const rawMedia = Array.isArray(json?.media) ? json.media : [];
+    const items: GalleryItem[] = [];
+    for (const m of rawMedia) {
+      const url = typeof m?.url === 'string' ? m.url.trim() : '';
+      if (!/^https?:\/\/i\.imgur\.com\//i.test(url)) continue;
+      const isVideo =
+        m.type === 'video' ||
+        /video\//i.test(m.mime_type || '') ||
+        /\.(mp4|webm|gifv)(\?.*)?$/i.test(url);
+      const mp4Url = isVideo ? url.replace(/\.(gifv|webm)(\?.*)?$/i, '.mp4') : undefined;
+      const posterUrl =
+        isVideo && m.id ? `https://i.imgur.com/${m.id}h.jpg` : url;
+      items.push({
+        id: String(m.id || `imgur_${items.length}`),
+        url: posterUrl,
+        originalUrl: url,
+        mp4Url,
+        gifUrl: /\.gif(\?.*)?$/i.test(url) ? url : undefined,
+        isAnimated: Boolean(isVideo || m.metadata?.is_animated || /\.gif(\?.*)?$/i.test(url)),
+        width: Number(m.width || 1200),
+        height: Number(m.height || 900),
+        caption: m.metadata?.description || m.metadata?.title || undefined,
+      });
+    }
+    if (items.length === 0) {
+      imgurAlbumCache.set(cleanId, [], 10 * 60_000);
+      return null;
+    }
+    imgurAlbumCache.set(cleanId, items, 30 * 60_000);
+    return items;
+  } catch {
+    return null;
+  }
+}
+
+export async function enrichImgurAlbumPost(post: RedditPost): Promise<RedditPost> {
+  if (post.mediaKind === 'gallery' && post.gallery && post.gallery.length > 0) return post;
+  const albumId = extractImgurAlbumId(post.url);
+  if (!albumId) return post;
+  const items = await resolveImgurAlbum(albumId);
+  if (!items || items.length === 0) return post;
+  if (items.length === 1 && items[0].mp4Url) {
+    return {
+      ...post,
+      mediaKind: 'video',
+      imageUrl: items[0].url,
+      originalImageUrl: items[0].originalUrl,
+      video: {
+        mp4Url: items[0].mp4Url,
+        posterUrl: items[0].url,
+        sourceUrl: post.url,
+        hasAudio: true,
+        isGif: false,
+        width: items[0].width,
+        height: items[0].height,
+      },
+    };
+  }
+  if (items.length === 1) {
+    return {
+      ...post,
+      mediaKind: 'image',
+      imageUrl: items[0].url,
+      originalImageUrl: items[0].originalUrl,
+      imageWidth: items[0].width,
+      imageHeight: items[0].height,
+      isComic: detectIsComic(post.subreddit, items[0].width, items[0].height),
+    };
+  }
+  return {
+    ...post,
+    mediaKind: 'gallery',
+    gallery: items,
+    imageUrl: items[0].url,
+    originalImageUrl: items[0].originalUrl,
+    imageWidth: items[0].width,
+    imageHeight: items[0].height,
+    isComic: detectIsComic(post.subreddit, items[0].width, items[0].height, items),
+  };
 }

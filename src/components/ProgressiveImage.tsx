@@ -1,6 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ImageOff, RotateCw } from 'lucide-react';
 import { PostPictureLink } from './AppLink';
+
+const IREDDIT_FALLBACK_EXTS = ['jpeg', 'jpg', 'png', 'webp', 'gif'] as const;
+
+function nextIRedditFallbackUrl(currentUrl: string, tried: Set<string>): string | null {
+  const match = currentUrl.match(/^https:\/\/i\.redd\.it\/([a-z0-9]{8,20})\.(jpeg|jpg|png|webp|gif)$/i);
+  if (!match) return null;
+  const id = match[1];
+  for (const ext of IREDDIT_FALLBACK_EXTS) {
+    const candidate = `https://i.redd.it/${id}.${ext}`;
+    if (!tried.has(candidate)) return candidate;
+  }
+  return null;
+}
 
 // Global memory registry of image URLs that have finished decoding in this session.
 // Prevents redundant reloads, spinners, or black flashes when moving between Feed, Comments, and Fullscreen Reel.
@@ -98,12 +111,14 @@ export function ProgressiveImage({
   const [showSpinner, setShowSpinner] = useState(false);
   const [broken, setBroken] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+  const triedFallbacksRef = useRef<Set<string>>(new Set());
   const [activeSrc, setActiveSrc] = useState<string>(
     alreadyLoadedHd || !hasDistinctPreview ? src : previewSrc!,
   );
 
   useEffect(() => {
     setBroken(false);
+    triedFallbacksRef.current = new Set([src]);
     const distinct = Boolean(previewSrc && previewSrc !== src);
     if (!distinct || loadedImageUrls.has(src)) {
       setActiveSrc(src);
@@ -189,6 +204,13 @@ export function ProgressiveImage({
             }
           }}
           onError={() => {
+            triedFallbacksRef.current.add(activeSrc);
+            const extFallback = nextIRedditFallbackUrl(activeSrc, triedFallbacksRef.current);
+            if (extFallback) {
+              triedFallbacksRef.current.add(extFallback);
+              setActiveSrc(extFallback);
+              return;
+            }
             if (activeSrc === src && previewSrc && previewSrc !== src) {
               setActiveSrc(previewSrc);
               setHdReady(false);

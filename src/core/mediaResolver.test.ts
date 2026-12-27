@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   detectIsComic,
+  extractImgurAlbumId,
   isSafeDownloadUrl,
   normalizeRedditPost,
   sanitizeExternalUrl,
@@ -333,4 +334,97 @@ test('unwraps nested crossposts and external media parents even when outer post 
   });
   assert.equal(nestedGalleryCrosspost.mediaKind, 'gallery');
   assert.equal(nestedGalleryCrosspost.gallery?.length, 2);
+});
+
+test('recovers Reddit galleries when media_metadata reports status=failed (e.g. 1y1x1u7)', () => {
+  const withThumbExt = normalizeRedditPost({
+    id: '1y1x1u7',
+    subreddit: 'sex_comics',
+    title: 'Comic with failed gallery metadata',
+    url: 'https://www.reddit.com/gallery/1y1x1u7',
+    is_gallery: true,
+    thumbnail: 'https://preview.redd.it/xf5yqntbwy2i1.jpeg?width=140&auto=webp',
+    gallery_data: {
+      items: [
+        { media_id: 'xf5yqntbwy2i1', is_deleted: false },
+        { media_id: 'prgt1bxbwy2i1', is_deleted: false },
+      ],
+    },
+    media_metadata: {
+      xf5yqntbwy2i1: { status: 'failed' },
+      prgt1bxbwy2i1: { status: 'failed' },
+    },
+  });
+
+  assert.equal(withThumbExt.mediaKind, 'gallery');
+  assert.equal(withThumbExt.gallery?.length, 2);
+  assert.equal(withThumbExt.gallery?.[0].url, 'https://i.redd.it/xf5yqntbwy2i1.jpeg');
+  assert.equal(withThumbExt.gallery?.[1].url, 'https://i.redd.it/prgt1bxbwy2i1.jpeg');
+  assert.equal(withThumbExt.isComic, true);
+
+  const withoutThumbExt = normalizeRedditPost({
+    id: '1y1x1u7b',
+    subreddit: 'sex_comics',
+    title: 'NSFW thumbnail hides extension',
+    url: 'https://www.reddit.com/gallery/1y1x1u7b',
+    is_gallery: true,
+    thumbnail: 'nsfw',
+    gallery_data: {
+      items: [{ media_id: 'xf5yqntbwy2i1', is_deleted: false }],
+    },
+    media_metadata: {
+      xf5yqntbwy2i1: { status: 'failed' },
+    },
+  });
+
+  assert.equal(withoutThumbExt.mediaKind, 'gallery');
+  assert.equal(withoutThumbExt.gallery?.[0].url, '/api/reddit-gallery-image/xf5yqntbwy2i1');
+
+  const deletedEntry = normalizeRedditPost({
+    id: '1y1x1u7c',
+    subreddit: 'sex_comics',
+    is_gallery: true,
+    gallery_data: {
+      items: [{ media_id: 'xf5yqntbwy2i1', is_deleted: true }],
+    },
+    media_metadata: {
+      xf5yqntbwy2i1: { status: 'failed' },
+    },
+  });
+  assert.equal(deletedEntry.mediaKind, 'link');
+});
+
+test('extracts Imgur album IDs and promotes Imgur album posts with Reddit previews to native images (e.g. 10fvhfj)', () => {
+  assert.equal(extractImgurAlbumId('https://imgur.com/a/OIpz43S'), 'OIpz43S');
+  assert.equal(extractImgurAlbumId('https://m.imgur.com/gallery/beach-trip-AbC1234'), 'AbC1234');
+  assert.equal(extractImgurAlbumId('https://imgur.com/single1'), null);
+
+  const post = normalizeRedditPost({
+    id: '10fvhfj',
+    subreddit: 'CartoonPorn',
+    title: 'NaughtyComix - The Dawsons Beach Trip',
+    url: 'https://imgur.com/a/OIpz43S',
+    preview: {
+      images: [
+        {
+          source: {
+            url: 'https://external-preview.redd.it/sample-1200.jpg?auto=webp',
+            width: 1200,
+            height: 630,
+          },
+          resolutions: [
+            {
+              url: 'https://external-preview.redd.it/sample-1080.jpg?width=1080',
+              width: 1080,
+              height: 567,
+            },
+          ],
+        },
+      ],
+    },
+  });
+
+  assert.equal(post.mediaKind, 'image');
+  assert.equal(post.imageUrl, 'https://external-preview.redd.it/sample-1080.jpg?width=1080');
+  assert.equal(post.originalImageUrl, 'https://external-preview.redd.it/sample-1200.jpg?auto=webp');
 });
