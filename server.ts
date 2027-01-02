@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
@@ -105,8 +106,31 @@ function requireSafeOrigin(
   next();
 }
 
+function isLoopbackRemote(req: express.Request): boolean {
+  const remote = req.socket?.remoteAddress || '';
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+}
+
+// In standalone Windows EXE mode (bound to 0.0.0.0 for home Wi-Fi phone sync),
+// restrict all routes except PIN-authenticated /api/lan-sync and /api/health to loopback only.
+app.use((req, res, next) => {
+  if (!process.env['VIEWER_STANDALONE']) {
+    next();
+    return;
+  }
+  if (isLoopbackRemote(req)) {
+    next();
+    return;
+  }
+  if (req.path === '/api/lan-sync' || req.path === '/api/health') {
+    next();
+    return;
+  }
+  res.status(403).json({ error: 'Only local loopback access is allowed on this route.' });
+});
+
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, app: 'viewer', version: '1.6.3' });
+  res.json({ ok: true, app: 'viewer', version: '1.6.5' });
 });
 
 // ============================================================
@@ -1337,6 +1361,170 @@ app.post('/api/sync/stats', requireSafeOrigin, (req, res) => {
 });
 
 // ============================================================
+// 5a-2. Direct Home Wi-Fi Sync (Laptop <-> Android Phone, PIN-protected)
+// ============================================================
+
+const LAN_PIN_FILE = path.join(viewerDataDir, 'lan-sync-pin.txt');
+let cachedLanPin: string | null = null;
+let lastLanPhoneSyncAt: number | null = null;
+const lanPinFailures = new Map<string, { count: number; resetAt: number }>();
+
+function getOrCreateLanPin(): string {
+  if (cachedLanPin && /^\d{6}$/.test(cachedLanPin)) return cachedLanPin;
+  try {
+    if (fs.existsSync(LAN_PIN_FILE)) {
+      const existing = fs.readFileSync(LAN_PIN_FILE, 'utf8').trim();
+      if (/^\d{6}$/.test(existing)) {
+        cachedLanPin = existing;
+        return existing;
+      }
+    }
+  } catch {
+    // regenerate below
+  }
+  return rotateLanPin();
+}
+
+function rotateLanPin(): string {
+  const next = String(crypto.randomInt(100000, 1000000));
+  cachedLanPin = next;
+  try {
+    fs.mkdirSync(viewerDataDir, { recursive: true });
+    fs.writeFileSync(LAN_PIN_FILE, `${next}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // keep in memory if disk write fails
+  }
+  return next;
+}
+
+function verifyLanPin(supplied: string, expected: string): boolean {
+  const clean = String(supplied || '').replace(/[\s-]+/g, '').trim();
+  if (!/^\d{6}$/.test(clean) || !/^\d{6}$/.test(expected)) return false;
+  return crypto.timingSafeEqual(Buffer.from(clean, 'utf8'), Buffer.from(expected, 'utf8'));
+}
+
+function listLanAddresses(port: number): string[] {
+  const ifaces = os.networkInterfaces();
+  const preferred: string[] = [];
+  const other: string[] = [];
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.internal || info.family !== 'IPv4') continue;
+      const ip = info.address;
+      if (!ip || ip.startsWith('169.254.')) continue;
+      const hostPort = `${ip}:${port}`;
+      if (ip.startsWith('192.168.') || ip.startsWith('10.') || /^172\.(?:1[6-9]|2\d|3[01])\./.test(ip)) {
+        preferred.push(hostPort);
+      } else {
+        other.push(hostPort);
+      }
+    }
+  }
+  return Array.from(new Set([...preferred, ...other]));
+}
+
+function resolveCurrentPort(req: express.Request): number {
+  const hostHeader = String(req.headers.host || '');
+  const m = hostHeader.match(/:(\d+)$/);
+  if (m?.[1]) {
+    const parsed = Number(m[1]);
+    if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) return parsed;
+  }
+  return Number(process.env['PORT'] || 3000);
+}
+
+function setLanSyncCors(req: express.Request, res: express.Response): void {
+  const origin = String(req.headers.origin || '');
+  if (
+    origin === 'https://localhost' ||
+    origin === 'capacitor://localhost' ||
+    /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(origin)
+  ) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Viewer-Lan-Pin');
+}
+
+app.get('/api/lan-sync/info', (req, res) => {
+  if (process.env['VIEWER_STANDALONE'] && !isLoopbackRemote(req)) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  const port = resolveCurrentPort(req);
+  res.json({
+    available: true,
+    addresses: listLanAddresses(port),
+    pin: getOrCreateLanPin(),
+    port,
+    lastPhoneSyncAt: lastLanPhoneSyncAt,
+  });
+});
+
+app.post('/api/lan-sync/rotate-pin', requireSafeOrigin, (req, res) => {
+  if (process.env['VIEWER_STANDALONE'] && !isLoopbackRemote(req)) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  res.json({ ok: true, pin: rotateLanPin() });
+});
+
+app.options('/api/lan-sync', (req, res) => {
+  setLanSyncCors(req, res);
+  res.status(204).end();
+});
+
+app.post('/api/lan-sync', (req, res) => {
+  setLanSyncCors(req, res);
+  const ipKey = String(req.socket?.remoteAddress || 'unknown');
+  const now = Date.now();
+  const bucket = lanPinFailures.get(ipKey);
+  if (bucket && bucket.resetAt > now && bucket.count >= 10) {
+    res.status(429).json({ error: 'Too many invalid PIN attempts. Wait a few minutes and try again.' });
+    return;
+  }
+
+  const headerPin = typeof req.headers['x-viewer-lan-pin'] === 'string' ? req.headers['x-viewer-lan-pin'] : '';
+  const bodyPin = typeof req.body?.pin === 'string' ? req.body.pin : '';
+  const expectedPin = getOrCreateLanPin();
+  if (!verifyLanPin(headerPin || bodyPin, expectedPin)) {
+    const nextCount = bucket && bucket.resetAt > now ? bucket.count + 1 : 1;
+    lanPinFailures.set(ipKey, { count: nextCount, resetAt: now + 5 * 60 * 1000 });
+    res.status(401).json({ error: 'Incorrect 6-digit Sync PIN. Check the PIN shown on your laptop.' });
+    return;
+  }
+  lanPinFailures.delete(ipKey);
+
+  const incomingPrefs =
+    req.body && typeof req.body === 'object' && req.body.prefs && typeof req.body.prefs === 'object'
+      ? (req.body.prefs as Record<string, unknown>)
+      : null;
+  const incomingStats =
+    req.body &&
+    typeof req.body === 'object' &&
+    req.body.stats &&
+    typeof req.body.stats === 'object' &&
+    'devices' in (req.body.stats as Record<string, unknown>)
+      ? (req.body.stats as ActivityStatsLedger)
+      : null;
+
+  const mergedPrefs = incomingPrefs
+    ? saveServerPrefs({ ...incomingPrefs, updatedAt: Number(incomingPrefs.updatedAt) || now })
+    : loadServerPrefs();
+  const mergedStats = incomingStats ? saveServerStats(incomingStats, false) : loadServerStats();
+
+  lastLanPhoneSyncAt = now;
+  res.json({
+    ok: true,
+    prefs: mergedPrefs,
+    stats: mergedStats,
+    syncedAt: now,
+  });
+});
+
+// ============================================================
 // 5b. Native Android APK Download & Build Metadata
 // ============================================================
 
@@ -1399,7 +1587,7 @@ app.get('/api/apk/info', (_req, res) => {
   res.json({
     available: Boolean(meta),
     filename: APK_FILENAME,
-    version: '1.3.0',
+    version: '1.5.0',
     appId: 'com.viewer.reddit',
     sizeBytes: meta?.sizeBytes ?? 0,
     builtAt: meta?.builtAt ?? null,
@@ -1511,7 +1699,7 @@ app.get('/api/desktop/info', (_req, res) => {
   res.json({
     available: Boolean(meta) || canBuildOnDemand,
     filename: DESKTOP_EXE_FILENAME,
-    version: '1.6.3',
+    version: '1.6.5',
     sizeBytes: meta?.sizeBytes ?? 0,
     builtAt: meta?.builtAt ?? null,
     sha256: meta?.sha256 ?? null,
@@ -1532,7 +1720,7 @@ app.post('/api/desktop/prepare', requireSafeOrigin, async (_req, res) => {
   res.json({
     available: true,
     filename: DESKTOP_EXE_FILENAME,
-    version: '1.6.3',
+    version: '1.6.5',
     sizeBytes: meta.sizeBytes,
     builtAt: meta.builtAt,
     sha256: meta.sha256,

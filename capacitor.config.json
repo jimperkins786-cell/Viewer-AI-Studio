@@ -27,12 +27,6 @@
   "server": {
     "androidScheme": "https",
     "cleartext": false,
-    "allowNavigation": [
-      "*.firebaseapp.com",
-      "accounts.google.com",
-      "*.google.com",
-      "*.googleapis.com",
-      "*.gstatic.com"
-    ]
+    "allowNavigation": []
   }
 }

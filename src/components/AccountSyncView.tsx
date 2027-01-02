@@ -19,6 +19,7 @@ import {
   Smartphone,
   Upload,
   UserCheck,
+  Wifi,
 } from 'lucide-react';
 import {
   apiClient,
@@ -31,18 +32,24 @@ import {
   verifyApkBinary,
   verifyWindowsExeBinary,
 } from '../core/apkVerify';
-import { mintCloudPairingToken } from '../core/cloudSync';
+import { hasCachedPairingCredential, mintCloudPairingToken } from '../core/cloudSync';
 import { AppLink } from './AppLink';
 import { feedPath } from '../core/appLinks';
 import { describeStatus, type SyncStatus } from '../core/syncChannel';
 import {
-  buildAuthorizedPairingRelayUrl,
+  buildDirectGoogleAuthUrl,
   buildLocalPairReturnUrl,
   CLOUD_PAIRING_PREFIX,
   decodeCloudPairingToken,
   diagnoseCloudPairingInput,
   isAllowedLocalPairReturn,
 } from '../core/cloudSyncPairing';
+import {
+  formatLanPin,
+  loadSavedLanSyncConfig,
+  normalizeLanPin,
+  normalizeLaptopAddress,
+} from '../core/lanSync';
 import { extractAuthCodeRobust, hasActionableRedirectInput } from '../core/mediaAccelerator';
 import { useViewerStore } from '../store/viewerStore';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -99,6 +106,8 @@ export function AccountSyncView() {
     connectCloudSyncWithToken,
     disconnectCloudSync,
     syncCloudNow,
+    syncWithLaptopLan,
+    pullFromLaptopServerNow,
   } = useViewerStore();
 
   const isNative = isNativeCapacitor();
@@ -117,6 +126,24 @@ export function AccountSyncView() {
   const [exchanging, setExchanging] = useState(false);
   const [showCloudPairing, setShowCloudPairing] = useState(isNative || isLocalStandalone);
   const [cloudPairInput, setCloudPairInput] = useState('');
+  const [directGoogleAuthUrl, setDirectGoogleAuthUrl] = useState(() => buildDirectGoogleAuthUrl());
+  const savedLanInit = useRef(loadSavedLanSyncConfig());
+  const [lanAddress, setLanAddress] = useState(savedLanInit.current?.address || '');
+  const [lanPin, setLanPin] = useState(savedLanInit.current?.pin || '');
+  const [lanSyncing, setLanSyncing] = useState(false);
+  const [lanError, setLanError] = useState<string | null>(null);
+  const [lanLastSyncedAt, setLanLastSyncedAt] = useState<number | null>(
+    savedLanInit.current?.lastSyncedAt || null,
+  );
+  const [laptopLanInfo, setLaptopLanInfo] = useState<{
+    addresses: string[];
+    pin: string;
+    port: number;
+    lastPhoneSyncAt: number | null;
+  } | null>(null);
+  const [rotatingLanPin, setRotatingLanPin] = useState(false);
+  const [copiedLanField, setCopiedLanField] = useState<'addr' | 'pin' | null>(null);
+  const lastSeenPhoneSyncRef = useRef<number | null>(null);
   const [mintingPairToken, setMintingPairToken] = useState(false);
   const [generatedPairToken, setGeneratedPairToken] = useState<string | null>(null);
   const [copiedPairToken, setCopiedPairToken] = useState(false);
@@ -160,7 +187,7 @@ export function AccountSyncView() {
           setCloudPairInput(text);
           setShowCloudPairing(true);
           pushToast({
-            message: 'Cloud Sync pairing token detected from clipboard — tap Link Device.',
+            message: 'Google sign-in link detected from clipboard — tap Link Device.',
             tone: 'info',
           });
         }
@@ -178,6 +205,95 @@ export function AccountSyncView() {
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [cloudUser, pushToast]);
+
+  useEffect(() => {
+    if (isNative) return;
+    let active = true;
+    const fetchLanInfo = async () => {
+      try {
+        const res = await fetch('/api/lan-sync/info', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          available?: boolean;
+          addresses?: string[];
+          pin?: string;
+          port?: number;
+          lastPhoneSyncAt?: number | null;
+        };
+        if (!active || !data?.pin) return;
+        setLaptopLanInfo({
+          addresses: Array.isArray(data.addresses) ? data.addresses : [],
+          pin: data.pin,
+          port: Number(data.port) || 3000,
+          lastPhoneSyncAt: typeof data.lastPhoneSyncAt === 'number' ? data.lastPhoneSyncAt : null,
+        });
+        if (
+          typeof data.lastPhoneSyncAt === 'number' &&
+          data.lastPhoneSyncAt !== lastSeenPhoneSyncRef.current
+        ) {
+          const hadPrevious = lastSeenPhoneSyncRef.current !== null;
+          lastSeenPhoneSyncRef.current = data.lastPhoneSyncAt;
+          if (hadPrevious) {
+            void pullFromLaptopServerNow();
+            pushToast({ message: 'Synced latest changes from your phone.', tone: 'success' });
+          }
+        }
+      } catch {
+        // ignore if server info is unavailable
+      }
+    };
+    void fetchLanInfo();
+    const intervalId = isLocalStandalone ? window.setInterval(fetchLanInfo, 6000) : null;
+    return () => {
+      active = false;
+      if (intervalId !== null) window.clearInterval(intervalId);
+    };
+  }, [isNative, isLocalStandalone, pullFromLaptopServerNow, pushToast]);
+
+  const handleRotateLanPin = async () => {
+    if (rotatingLanPin) return;
+    setRotatingLanPin(true);
+    try {
+      const res = await fetch('/api/lan-sync/rotate-pin', { method: 'POST' });
+      if (!res.ok) throw new Error('Could not generate a new PIN.');
+      const data = (await res.json()) as { pin?: string };
+      if (data.pin) {
+        setLaptopLanInfo((prev) => (prev ? { ...prev, pin: data.pin! } : prev));
+        pushToast({ message: 'Generated a new 6-digit Wi-Fi Sync PIN.', tone: 'info' });
+      }
+    } catch {
+      pushToast({ message: 'Could not rotate Sync PIN.', tone: 'error' });
+    } finally {
+      setRotatingLanPin(false);
+    }
+  };
+
+  const handleSyncWithLaptopLan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (lanSyncing) return;
+    setLanSyncing(true);
+    setLanError(null);
+    const res = await syncWithLaptopLan(lanAddress, lanPin);
+    setLanSyncing(false);
+    if (res.ok) {
+      const normalized = normalizeLaptopAddress(lanAddress);
+      if (normalized) setLanAddress(normalized.display);
+      const cleanPin = normalizeLanPin(lanPin);
+      if (cleanPin) setLanPin(cleanPin);
+      setLanLastSyncedAt(res.syncedAt || Date.now());
+      setLanError(null);
+    } else {
+      setLanError(res.error || 'Could not sync with laptop.');
+    }
+  };
+
+  const handleStartDirectGoogleAuth = () => {
+    awaitingCloudPairReturnRef.current = true;
+    setShowCloudPairing(true);
+    window.setTimeout(() => {
+      setDirectGoogleAuthUrl(buildDirectGoogleAuthUrl());
+    }, 300);
+  };
 
   const handleMintPairToken = async (autoRedirectToLocal = false) => {
     setMintingPairToken(true);
@@ -1028,7 +1144,7 @@ export function AccountSyncView() {
 
           {cloudUser ? (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {!isNative && !isLocalStandalone && (
+              {((!isNative && !isLocalStandalone) || hasCachedPairingCredential()) && (
                 <button
                   type="button"
                   onClick={() => void handleMintPairToken(Boolean(safePairReturnOrigin))}
@@ -1047,7 +1163,9 @@ export function AccountSyncView() {
                       ? 'Authorize & Link Local App'
                       : mintingPairToken
                         ? 'Generating…'
-                        : 'Link Laptop / Android'}
+                        : isNative
+                          ? 'Copy Token for Laptop'
+                          : 'Link Phone / Laptop'}
                   </span>
                 </button>
               )}
@@ -1075,20 +1193,18 @@ export function AccountSyncView() {
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {isNative ? (
+              {isNative || isLocalStandalone || cloudPairingNeeded ? (
                 <a
-                  href={buildAuthorizedPairingRelayUrl(null)}
+                  href={directGoogleAuthUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={() => {
-                    awaitingCloudPairReturnRef.current = true;
-                  }}
-                  data-testid="cloud-sync-open-browser-btn"
+                  onClick={handleStartDirectGoogleAuth}
+                  data-testid="cloud-sync-google-direct-btn"
                   className="px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 shrink-0 transition-opacity hover:opacity-90"
                   style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
                 >
                   <ExternalLink className="w-4 h-4" />
-                  <span>1. Sign in via Chrome</span>
+                  <span>1. Sign in with Google</span>
                 </a>
               ) : isPairRelayRequest && safePairReturnOrigin ? (
                 <button
@@ -1135,6 +1251,193 @@ export function AccountSyncView() {
           </p>
         </div>
 
+        {/* Instant Direct Wi-Fi Sync (Laptop <-> Android on same Wi-Fi — zero Google error pages) */}
+        <div
+          data-testid="lan-sync-panel"
+          className="p-4 rounded-xl border space-y-3 text-xs"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold" style={{ color: 'var(--text-primary)' }}>
+              <Wifi className="w-4 h-4" style={{ color: '#34D399' }} />
+              <span>Instant Wi-Fi Sync (Same Network · No Google Required)</span>
+            </div>
+            {!isNative && laptopLanInfo && (
+              <button
+                type="button"
+                onClick={() => void handleRotateLanPin()}
+                disabled={rotatingLanPin}
+                data-testid="lan-sync-rotate-pin-btn"
+                className="px-2.5 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+              >
+                <RefreshCw className={`w-3 h-3 ${rotatingLanPin ? 'animate-spin' : ''}`} />
+                <span>New PIN</span>
+              </button>
+            )}
+          </div>
+
+          {isNative ? (
+            <form onSubmit={handleSyncWithLaptopLan} className="space-y-2.5">
+              <p className="leading-relaxed">
+                Open Viewer on your laptop (Windows EXE) on the same Wi-Fi, enter the{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>Laptop Address</strong> and{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>6-digit PIN</strong> shown there, then tap{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>Sync with Laptop</strong>.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                <input
+                  type="text"
+                  inputMode="url"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={lanAddress}
+                  onChange={(e) => setLanAddress(e.target.value)}
+                  placeholder="Laptop Wi-Fi address (e.g. 192.168.1.42:3000)"
+                  aria-label="Laptop Wi-Fi address"
+                  data-testid="lan-sync-address-input"
+                  className="sm:col-span-6 px-3 py-2 text-xs rounded-lg border bg-transparent font-mono-tabular"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                />
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  value={lanPin}
+                  onChange={(e) => setLanPin(e.target.value)}
+                  placeholder="6-digit PIN"
+                  aria-label="6-digit Sync PIN"
+                  data-testid="lan-sync-pin-input"
+                  className="sm:col-span-3 px-3 py-2 text-xs rounded-lg border bg-transparent font-mono-tabular tracking-wider"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                />
+                <button
+                  type="submit"
+                  disabled={lanSyncing || !lanAddress.trim() || !lanPin.trim()}
+                  data-testid="lan-sync-now-btn"
+                  className="sm:col-span-3 px-4 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap"
+                  style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${lanSyncing ? 'animate-spin' : ''}`} />
+                  <span>{lanSyncing ? 'Syncing…' : 'Sync with Laptop'}</span>
+                </button>
+              </div>
+              {lanLastSyncedAt && !lanError && (
+                <p
+                  data-testid="lan-sync-success"
+                  className="text-[11px] font-medium flex items-center gap-1.5"
+                  style={{ color: '#34D399' }}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Synced with laptop at {new Date(lanLastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.
+                  </span>
+                </p>
+              )}
+              {lanError && (
+                <p
+                  data-testid="lan-sync-error"
+                  className="text-[11px] leading-relaxed"
+                  style={{ color: '#FCA5A5' }}
+                >
+                  {lanError}
+                </p>
+              )}
+            </form>
+          ) : (
+            <div className="space-y-2.5">
+              <p className="leading-relaxed">
+                On your Android phone (same Wi-Fi), open <strong style={{ color: 'var(--text-primary)' }}>Account &amp; Sync</strong>{' '}
+                and enter this laptop address &amp; 6-digit PIN to sync feeds, weights, read posts, settings, and stats instantly:
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div
+                  className="px-3 py-2 rounded-lg border flex items-center justify-between gap-2"
+                  style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                      Laptop Wi-Fi Address
+                    </div>
+                    <div
+                      data-testid="lan-sync-laptop-address"
+                      className="font-mono-tabular text-xs font-semibold truncate"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {laptopLanInfo?.addresses?.[0] || `localhost:${laptopLanInfo?.port || 3000}`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const val = laptopLanInfo?.addresses?.[0] || `localhost:${laptopLanInfo?.port || 3000}`;
+                      navigator.clipboard?.writeText(val);
+                      setCopiedLanField('addr');
+                      window.setTimeout(() => setCopiedLanField(null), 1800);
+                    }}
+                    className="px-2 py-1 rounded hover:bg-[var(--bg-hover)] flex items-center gap-1 shrink-0"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    {copiedLanField === 'addr' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedLanField === 'addr' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+
+                <div
+                  className="px-3 py-2 rounded-lg border flex items-center justify-between gap-2"
+                  style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                      6-Digit Sync PIN
+                    </div>
+                    <div
+                      data-testid="lan-sync-laptop-pin"
+                      className="font-mono-tabular text-sm font-bold tracking-widest"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {laptopLanInfo?.pin ? formatLanPin(laptopLanInfo.pin) : '— — —'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!laptopLanInfo?.pin) return;
+                      navigator.clipboard?.writeText(laptopLanInfo.pin);
+                      setCopiedLanField('pin');
+                      window.setTimeout(() => setCopiedLanField(null), 1800);
+                    }}
+                    className="px-2 py-1 rounded hover:bg-[var(--bg-hover)] flex items-center gap-1 shrink-0"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    {copiedLanField === 'pin' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedLanField === 'pin' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+              </div>
+              {laptopLanInfo && laptopLanInfo.addresses.length > 1 && (
+                <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Other local addresses: <span className="font-mono-tabular">{laptopLanInfo.addresses.slice(1).join(', ')}</span>
+                </p>
+              )}
+              {laptopLanInfo?.lastPhoneSyncAt && (
+                <p className="text-[11px] font-medium flex items-center gap-1.5" style={{ color: '#34D399' }}>
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Phone synced at {new Date(laptopLanInfo.lastPhoneSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.
+                  </span>
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Relay banner when opened from Windows EXE or Android APK to mint a pairing token */}
         {isPairRelayRequest && !isNative && !isLocalStandalone && (
           <div
@@ -1173,8 +1476,8 @@ export function AccountSyncView() {
           </div>
         )}
 
-        {/* Generated pairing token box on authorized web app */}
-        {generatedPairToken && !isNative && !isLocalStandalone && (
+        {/* Generated pairing token box */}
+        {generatedPairToken && (
           <div
             data-testid="cloud-sync-generated-token-box"
             className="p-3.5 rounded-xl border space-y-2.5 text-xs"
@@ -1189,17 +1492,19 @@ export function AccountSyncView() {
                 One-Time Device Pairing Token (valid ~1 hour · signs in permanently)
               </span>
               <div className="flex flex-wrap items-center gap-2">
-                <a
-                  href={buildLocalPairReturnUrl('http://localhost:3000', generatedPairToken) || '#'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  data-testid="cloud-sync-autolink-windows-btn"
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1"
-                  style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
-                >
-                  <Laptop className="w-3.5 h-3.5" />
-                  <span>Auto-Link Windows App</span>
-                </a>
+                {!isNative && !isLocalStandalone && (
+                  <a
+                    href={buildLocalPairReturnUrl('http://localhost:3000', generatedPairToken) || '#'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="cloud-sync-autolink-windows-btn"
+                    className="px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1"
+                    style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+                  >
+                    <Laptop className="w-3.5 h-3.5" />
+                    <span>Auto-Link Windows App</span>
+                  </a>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1227,14 +1532,13 @@ export function AccountSyncView() {
               {generatedPairToken}
             </div>
             <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              On your laptop, click <strong>Auto-Link Windows App</strong> while Viewer-Windows.exe is running, or
-              copy and paste this token into Viewer on Android or Windows once. After linking, Cloud Sync stays active
-              permanently with no AI Studio required.
+              Paste this token into Viewer on your other device once. After linking, Cloud Sync stays signed in
+              automatically with no extra steps.
             </p>
           </div>
         )}
 
-        {/* Local Windows EXE / Android APK Pairing Panel */}
+        {/* Direct Google Sign-In & Device Linking Panel (Android APK, Windows EXE, or fallback) */}
         {!cloudUser && (isLocalStandalone || isNative || cloudPairingNeeded) && (
           <div
             data-testid="cloud-sync-pairing-panel"
@@ -1250,35 +1554,41 @@ export function AccountSyncView() {
                 <KeyRound className="w-4 h-4" style={{ color: 'var(--accent)' }} />
                 <span>
                   {isNative
-                    ? 'One-Time Android Cloud Sync Pairing'
-                    : 'One-Time Laptop Cloud Sync Pairing'}
+                    ? 'Sign in with Google on Android'
+                    : 'Sign in with Google on Laptop'}
                 </span>
               </div>
-              {!isNative && (
-                <a
-                  href={buildAuthorizedPairingRelayUrl(
-                    isLocalStandalone && typeof window !== 'undefined' ? window.location.origin : null,
-                  )}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => {
-                    awaitingCloudPairReturnRef.current = true;
-                  }}
-                  data-testid="cloud-sync-browser-relay-btn"
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5"
-                  style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Sign in via Browser & Auto-Link</span>
-                </a>
-              )}
+              <a
+                href={directGoogleAuthUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={handleStartDirectGoogleAuth}
+                data-testid="cloud-sync-browser-relay-btn"
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5"
+                style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>1. Open Google Sign-In</span>
+              </a>
             </div>
 
-            <p className="leading-relaxed">
-              {isNative
-                ? 'Tap “1. Sign in via Chrome” above (or tap “Link Laptop / Android” from Viewer in your browser), copy the viewer-sync token, and paste it below. You only need to do this once.'
-                : 'Firebase Auth blocks direct Google popups from localhost until authorized. Click “Sign in via Browser & Auto-Link” above for 1-click pairing, or paste a pairing token from Viewer in AI Studio below — after linking once, this Windows app syncs directly forever.'}
-            </p>
+            <ol className="space-y-1.5 leading-relaxed list-decimal list-inside">
+              <li>
+                Tap <strong style={{ color: 'var(--text-primary)' }}>1. Sign in with Google</strong> and pick your
+                Google account in {isNative ? 'Chrome' : 'the new browser tab'}.
+              </li>
+              <li>
+                After picking your account, <code className="font-mono-tabular">firebaseapp.com</code> will display a{' '}
+                <strong style={{ color: '#FBBF24' }}>“missing initial state”</strong> message —{' '}
+                <strong style={{ color: '#34D399' }}>that is normal and means sign-in succeeded!</strong>
+              </li>
+              <li>
+                Do <strong>not</strong> copy the page text. Tap the{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>browser address bar at the very top</strong>, copy the
+                full URL (ending in <code className="font-mono-tabular">#access_token=…&amp;id_token=…</code>), paste
+                it below, and tap <strong style={{ color: 'var(--text-primary)' }}>Link Device</strong>.
+              </li>
+            </ol>
 
             <form onSubmit={handleSubmitCloudPairToken} className="space-y-2">
               <div className="flex flex-col sm:flex-row gap-2">
@@ -1302,8 +1612,8 @@ export function AccountSyncView() {
                         }, 0);
                       }
                     }}
-                    placeholder={`Paste ${CLOUD_PAIRING_PREFIX}… token or full return link here`}
-                    aria-label="Paste Cloud Sync pairing token"
+                    placeholder={`2. Paste the firebaseapp.com/#… URL (or ${CLOUD_PAIRING_PREFIX}… token)`}
+                    aria-label="Paste Google sign-in URL or Cloud Sync pairing token"
                     data-testid="cloud-sync-token-input"
                     className="flex-1 min-w-0 px-3 py-2 text-xs rounded-lg border bg-transparent font-mono-tabular"
                     style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
@@ -1336,7 +1646,11 @@ export function AccountSyncView() {
                   style={{ color: '#34D399' }}
                 >
                   <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>Valid pairing link detected — ready to link.</span>
+                  <span>
+                    {cloudPairDiagnosis.payload?.email
+                      ? `Ready to link ${cloudPairDiagnosis.payload.email} — tap Link Device.`
+                      : 'Valid Google sign-in link detected — tap Link Device.'}
+                  </span>
                 </p>
               )}
               {!cloudPairDiagnosis.valid && cloudPairDiagnosis.hint && (
@@ -1350,20 +1664,10 @@ export function AccountSyncView() {
               )}
             </form>
 
-            {!isNative && showCloudPairing && (
+            {showCloudPairing && (
               <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                Optional: To also allow direct popup login on localhost, add{' '}
-                <code className="font-mono-tabular">localhost</code> under{' '}
-                <a
-                  href="https://console.firebase.google.com/project/teak-walker-05zxv/authentication/settings"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="underline"
-                  style={{ color: 'var(--accent)' }}
-                >
-                  Firebase Console → Authentication → Authorized domains
-                </a>
-                .
+                You only need to do this once per device — after linking, feeds, weights, read posts, settings, and
+                stats stay synced automatically between your laptop and phone.
               </p>
             )}
           </div>
@@ -1536,7 +1840,7 @@ export function AccountSyncView() {
           </div>
           <div className="text-xs">
             <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Viewer Native Android App Active (v1.3)
+              Viewer Native Android App Active (v1.5)
             </div>
             <div style={{ color: 'var(--text-muted)' }}>
               Running standalone package <code className="font-mono-tabular">com.viewer.reddit</code> with direct

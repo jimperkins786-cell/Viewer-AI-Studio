@@ -3,6 +3,49 @@ import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { doc, getDocFromServer, initializeFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+// On Android Capacitor, CapacitorHttp monkey-patches window.fetch and buffers POST responses,
+// which breaks Firestore WebChannel long-polling streams. Google/Firebase endpoints send full CORS
+// headers for https://localhost, so route them through the unpatched WebView fetch instead.
+const FIREBASE_CORS_HOST_RE =
+  /(?:^|\.)(?:firestore\.googleapis\.com|identitytoolkit\.googleapis\.com|securetoken\.googleapis\.com|firebaseapp\.com|firebaseio\.com)$/i;
+
+function installNativeFirebaseFetchBypass(): void {
+  if (typeof window === 'undefined') return;
+  const win = window as unknown as {
+    Capacitor?: { isNativePlatform?: () => boolean };
+    CapacitorWebFetch?: typeof window.fetch;
+    __viewerFirebaseFetchPatched?: boolean;
+  };
+  if (win.__viewerFirebaseFetchPatched) return;
+  if (!win.Capacitor?.isNativePlatform?.() || typeof win.CapacitorWebFetch !== 'function') return;
+
+  const nativeFetch = win.CapacitorWebFetch.bind(window);
+  const patchedFetch = window.fetch.bind(window);
+  win.__viewerFirebaseFetchPatched = true;
+
+  window.fetch = ((resource: RequestInfo | URL, init?: RequestInit) => {
+    try {
+      const rawUrl =
+        typeof resource === 'string'
+          ? resource
+          : resource instanceof URL
+            ? resource.toString()
+            : resource?.url || '';
+      if (rawUrl.startsWith('https://')) {
+        const host = new URL(rawUrl).hostname;
+        if (FIREBASE_CORS_HOST_RE.test(host)) {
+          return nativeFetch(resource, init);
+        }
+      }
+    } catch {
+      // fall through to default fetch
+    }
+    return patchedFetch(resource, init);
+  }) as typeof window.fetch;
+}
+
+installNativeFirebaseFetchBypass();
+
 const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(
   app,

@@ -32,6 +32,11 @@ import {
   type PersistedPrefsPayload,
   type PostsApiResponse,
 } from '../core/apiClient';
+import {
+  normalizeLanPin,
+  normalizeLaptopAddress,
+  saveLanSyncConfig,
+} from '../core/lanSync';
 import { coverageOf } from '../core/coverage';
 import { depthCutoff, firstPageSize, sourcesToDeepen } from '../core/feedDepth';
 import {
@@ -2014,6 +2019,11 @@ export interface ViewerStoreState {
   connectCloudSyncWithToken: (rawToken: string) => Promise<boolean>;
   disconnectCloudSync: () => Promise<void>;
   syncCloudNow: () => Promise<void>;
+  syncWithLaptopLan: (
+    rawAddress: string,
+    rawPin: string,
+  ) => Promise<{ ok: boolean; error?: string; syncedAt?: number }>;
+  pullFromLaptopServerNow: () => Promise<void>;
 
   selectFeed: (feedId: string) => Promise<void>;
   openSubreddit: (sub: string, opts?: { fromSearch?: boolean }) => Promise<void>;
@@ -3275,6 +3285,10 @@ const store = create<ViewerStoreState>((set, get) => ({
       const code = (err as { code?: string })?.code || '';
       if (isUnauthorizedDomainError(err) || code === CLOUD_PAIRING_REQUIRED_CODE) {
         set({ cloudPairingNeeded: true, cloudSyncError: null });
+        get().pushToast({
+          message: 'Use "1. Sign in with Google" below to link this device directly.',
+          tone: 'info',
+        });
       } else {
         const msg = err instanceof Error ? err.message : 'Cloud sign-in failed.';
         set({ cloudSyncError: msg });
@@ -3326,6 +3340,97 @@ const store = create<ViewerStoreState>((set, get) => ({
     set({ cloudSyncing: true, cloudSyncError: null });
     await Promise.all([cloudPrefsChannel.runNow(), cloudStatsChannel.runNow()]);
     set({ cloudSyncing: false });
+  },
+
+  pullFromLaptopServerNow: async () => {
+    if (isNativeCapacitor()) return;
+    try {
+      await pullFromServer();
+    } catch {
+      // ignore transient loopback read errors
+    }
+  },
+
+  syncWithLaptopLan: async (
+    rawAddress: string,
+    rawPin: string,
+  ): Promise<{ ok: boolean; error?: string; syncedAt?: number }> => {
+    const addr = normalizeLaptopAddress(rawAddress);
+    if (!addr) {
+      return {
+        ok: false,
+        error: 'Enter the laptop Wi-Fi address shown on your laptop (e.g. 192.168.1.42:3000).',
+      };
+    }
+    const pin = normalizeLanPin(rawPin);
+    if (!pin) {
+      return {
+        ok: false,
+        error: 'Enter the 6-digit Sync PIN shown on your laptop.',
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12_000);
+    try {
+      const payload = {
+        pin,
+        prefs: buildPrefsPayloadFromState(get()),
+        stats: currentLedger(),
+      };
+      const resp = await fetch(`${addr.origin}/api/lan-sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Viewer-Lan-Pin': pin,
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        prefs?: PersistedPrefsPayload | null;
+        stats?: ActivityStatsLedger | null;
+        syncedAt?: number;
+      } | null;
+
+      if (!resp.ok || !data?.ok) {
+        return {
+          ok: false,
+          error:
+            data?.error ||
+            `Laptop returned HTTP ${resp.status}. Make sure Viewer is open on your laptop and the 6-digit PIN matches.`,
+        };
+      }
+
+      if (data.prefs) {
+        absorbPrefs(data.prefs);
+      }
+      if (data.stats && isValidLedgerShape(data.stats)) {
+        absorbLedger(data.stats, { pushToServer: false });
+      }
+      writeLocalPrefs(get());
+      flushDurableLedgerNow();
+
+      const syncedAt = typeof data.syncedAt === 'number' ? data.syncedAt : Date.now();
+      saveLanSyncConfig({ address: addr.display, pin, lastSyncedAt: syncedAt });
+      get().pushToast({
+        message: 'Synced with laptop! Feeds, weights, read posts & stats are up to date.',
+        tone: 'success',
+      });
+      return { ok: true, syncedAt };
+    } catch (err) {
+      const aborted = err instanceof Error && err.name === 'AbortError';
+      return {
+        ok: false,
+        error: aborted
+          ? 'Connection timed out. Make sure Viewer is running on your laptop, both devices are on the same Wi-Fi, and Windows Firewall allows Viewer.'
+          : 'Could not reach your laptop. Check that Viewer is open on your laptop, both devices are on the same Wi-Fi, and the IP address is exact.',
+      };
+    } finally {
+      window.clearTimeout(timer);
+    }
   },
 
   boot: async () => {

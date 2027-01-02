@@ -4,7 +4,6 @@ import {
   onAuthStateChanged,
   signInWithCredential,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
   type Unsubscribe,
   type User,
@@ -124,21 +123,25 @@ export async function signInCloudSync(): Promise<CloudSyncUser | null> {
       code === 'auth/popup-blocked' ||
       code === 'auth/operation-not-supported-in-this-environment'
     ) {
-      await signInWithRedirect(auth, googleProvider);
-      return null;
+      const pairingErr = new Error('Direct browser sign-in is required on this host.');
+      (pairingErr as { code?: string }).code = CLOUD_PAIRING_REQUIRED_CODE;
+      throw pairingErr;
     }
     throw err;
   }
 }
 
-export async function mintCloudPairingToken(forceRefresh = false): Promise<string> {
+export function hasCachedPairingCredential(): boolean {
   const MAX_AGE_MS = 45 * 60 * 1000;
-  if (
-    !forceRefresh &&
+  return Boolean(
     lastGoogleOAuthCred &&
-    Date.now() - lastGoogleOAuthCred.capturedAt < MAX_AGE_MS &&
-    (lastGoogleOAuthCred.idToken || lastGoogleOAuthCred.accessToken)
-  ) {
+      Date.now() - lastGoogleOAuthCred.capturedAt < MAX_AGE_MS &&
+      (lastGoogleOAuthCred.idToken || lastGoogleOAuthCred.accessToken),
+  );
+}
+
+export async function mintCloudPairingToken(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && hasCachedPairingCredential() && lastGoogleOAuthCred) {
     return encodeCloudPairingToken(lastGoogleOAuthCred);
   }
 
@@ -157,17 +160,41 @@ export async function mintCloudPairingToken(forceRefresh = false): Promise<strin
 export async function signInCloudSyncWithPairingToken(rawInput: string): Promise<CloudSyncUser> {
   const decoded = decodeCloudPairingToken(rawInput);
   if (!decoded) {
-    throw new Error('Invalid pairing token. Copy the full "viewer-sync:..." token and try again.');
+    throw new Error(
+      'Invalid sign-in link or pairing token. Copy the full firebaseapp.com URL after signing in with Google (or a viewer-sync: token) and try again.',
+    );
   }
   const credential = GoogleAuthProvider.credential(
     decoded.idToken ?? null,
     decoded.accessToken ?? null,
   );
-  const res = await signInWithCredential(auth, credential);
+  let res: UserCredential;
+  try {
+    res = await signInWithCredential(auth, credential);
+  } catch (err) {
+    const code = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : '';
+    const msg = err instanceof Error ? err.message : '';
+    if (
+      code === 'auth/invalid-credential' ||
+      code === 'auth/user-token-expired' ||
+      /INVALID_IDP_RESPONSE|Token used too late|expired/i.test(msg)
+    ) {
+      throw new Error(
+        'That Google sign-in link has expired or is incomplete. Click "1. Sign in with Google" to get a fresh link and paste it right away.',
+      );
+    }
+    throw err;
+  }
   const user = toCloudUser(res.user);
   if (!user) {
     throw new Error('Could not complete Google Cloud Sync sign-in.');
   }
+  lastGoogleOAuthCred = {
+    idToken: decoded.idToken,
+    accessToken: decoded.accessToken,
+    email: user.email || decoded.email,
+    capturedAt: Date.now(),
+  };
   if (user.emailVerified) {
     await ensureUserSyncAnchor(user);
   }

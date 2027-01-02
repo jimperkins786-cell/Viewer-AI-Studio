@@ -11,7 +11,7 @@ export interface EmbeddedAsset {
   gzBase64: string;
 }
 
-export const STANDALONE_APP_VERSION = '1.6.3';
+export const STANDALONE_APP_VERSION = '1.6.5';
 
 const DEFAULT_PORT = Number(process.env['PORT'] || 3000);
 const MAX_PORT = DEFAULT_PORT + 20;
@@ -153,7 +153,7 @@ function listenOnAvailablePort(
           reject(err);
         }
       });
-      server.listen(port, '127.0.0.1', () => {
+      server.listen(port, '0.0.0.0', () => {
         resolve({ server, port });
       });
     };
